@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pubkey-manager</title>
+<link rel="icon" href="/favicon.png" type="image/png" sizes="64x64">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any">
+<link rel="apple-touch-icon" href="/favicon.png">
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1c2330;--mut:#6b7686;--bd:#dde1e8;--ac:#2456d6;--ok:#17803d;--warn:#b45309;--bad:#b91c1c}
+@media(prefers-color-scheme:dark){:root{--bg:#12161d;--card:#1a202a;--fg:#e6e9ef;--mut:#8b96a8;--bd:#2c3442;--ac:#6c95ff;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171}}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+header{display:flex;gap:12px;align-items:center;padding:12px 20px;background:var(--card);border-bottom:1px solid var(--bd)}
+header h1{font-size:16px;margin:0;flex:1}main{max-width:1100px;margin:0 auto;padding:20px;display:grid;gap:20px}
+section{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:16px}
+h2{font-size:14px;margin:0 0 12px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut)}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--bd);vertical-align:top}
+th{color:var(--mut);font-weight:500;font-size:12px}td.m{font-family:ui-monospace,monospace;font-size:12px;word-break:break-all}
+input,select,textarea,button{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--bd);border-radius:6px;padding:6px 10px}
+button{cursor:pointer;background:var(--ac);color:#fff;border-color:var(--ac)}button.s{background:none;color:var(--fg);border-color:var(--bd)}button.d{background:none;color:var(--bad);border-color:var(--bd)}
+form{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}textarea{flex:1 1 360px;min-height:34px;font-family:ui-monospace,monospace;font-size:12px}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;background:var(--mut)}.dot.ok{background:var(--ok)}.dot.failed{background:var(--bad)}.dot.waiting,.dot.updating{background:var(--warn)}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.mut{color:var(--mut)}#err{color:var(--bad);padding:0 20px}
+button.i{width:20px;height:20px;padding:0;margin-left:6px;border-radius:50%;background:none;color:var(--ac);border:1.5px solid var(--ac);font:italic bold 12px/17px Georgia,serif;vertical-align:middle;text-transform:none;letter-spacing:0}
+button.i[aria-expanded=true]{background:var(--ac);color:#fff}
+#infotext{margin-bottom:12px}#infotext[hidden]{display:none}
+
+/* Tabs and bulk toolbar */
+nav.tabs{display:flex;gap:4px;max-width:1100px;margin:16px auto 0;padding:0 20px;border-bottom:1px solid var(--bd)}
+nav.tabs button{background:none;color:var(--mut);border:0;border-bottom:2px solid transparent;border-radius:6px 6px 0 0;padding:8px 16px;margin-bottom:-1px;font-weight:500}
+nav.tabs button[aria-selected=true]{color:var(--fg);border-bottom-color:var(--ac)}
+nav.tabs button:hover:not(:disabled){background:rgba(127,127,127,.12);filter:none;box-shadow:none}
+nav.tabs .n{color:var(--mut);font-weight:400}
+main>section[hidden]{display:none}
+.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 12px}#hosts thead th{padding-bottom:18px}.bar .sp{flex:1}
+td.chk,th.chk{width:1%;padding-right:3px}td.dotc{width:1%;padding-right:6px}td.dotc .dot{margin-right:0;vertical-align:middle}input[type=checkbox]{width:16px;height:16px;padding:0;accent-color:var(--ac);cursor:pointer;vertical-align:middle}
+tr.sel td{background:rgba(127,127,127,.08)}
+.bar button:disabled{cursor:not-allowed}
+
+th.sortable{cursor:pointer;user-select:none;white-space:nowrap}th.sortable:hover{color:var(--fg)}
+th.sortable .arr{display:inline-block;width:1.2em;padding-left:3px;font-size:9px;color:var(--ac)}
+th.sortable:has(.g){position:relative}th.sortable .g{font-size:8px;color:var(--mut)}th.sortable:has(.g) .arr{position:absolute;width:auto;padding:0;margin-left:2px;top:50%;transform:translateY(-50%)}
+th.sortable:focus-visible{outline:2px solid var(--ac);outline-offset:-2px}
+input.q{min-width:220px}
+
+/* Per-host actions menu */
+.menu{position:fixed;z-index:10;min-width:170px;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:4px;box-shadow:0 6px 20px rgba(0,0,0,.28);display:flex;flex-direction:column}
+.menu button{background:none;border:0;border-radius:5px;text-align:left;color:var(--fg);padding:7px 10px;white-space:nowrap}
+.menu button.d{color:var(--bad)}.menu button:disabled{opacity:.45;cursor:not-allowed}
+.menu button:hover:not(:disabled){background:rgba(127,127,127,.18);filter:none;box-shadow:none}
+button.more{font-weight:bold;padding:2px 10px;line-height:1.2}
+
+/* Button feedback: hover, pressed, keyboard focus, and a spinner while a request is running */
+button{transition:background-color .12s,filter .12s,transform .06s,box-shadow .12s,opacity .12s;--spin:#fff}
+button.s{--spin:var(--fg)}button.d{--spin:var(--bad)}
+button:hover:not(:disabled){filter:brightness(1.12);box-shadow:0 1px 5px rgba(0,0,0,.28)}
+button.s:hover:not(:disabled),button.d:hover:not(:disabled){background:rgba(127,127,127,.15);filter:none}
+button:active:not(:disabled){transform:translateY(1px) scale(.96);filter:brightness(.88);box-shadow:none}
+button.s:active:not(:disabled),button.d:active:not(:disabled){background:rgba(127,127,127,.3);filter:none}
+button:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+button:disabled{cursor:progress;opacity:.65}
+button.busy{position:relative;color:transparent!important}
+button.busy::after{content:"";position:absolute;left:50%;top:50%;width:14px;height:14px;margin:-7px 0 0 -7px;border:2px solid transparent;border-top-color:var(--spin);border-right-color:var(--spin);border-radius:50%;animation:spin .7s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){button{transition:none}button:active:not(:disabled){transform:none}}
+</style></head><body>
+<header><h1>pubkey-manager</h1><input id="tok" type="password" placeholder="admin token" size="26"><button id="login">Connect</button><button id="refresh" class="s">Refresh</button></header>
+<div id="err"></div><div id="note" class="ok" style="padding:0 20px"></div>
+<nav class="tabs" role="tablist"><button id="tab-hosts" role="tab" aria-selected="true" aria-controls="p-hosts">Hosts <span class="n" id="n-hosts"></span></button><button id="tab-keys" role="tab" aria-selected="false" aria-controls="p-keys">Public keys <span class="n" id="n-keys"></span></button><button id="tab-grants" role="tab" aria-selected="false" aria-controls="p-grants">Grants <span class="n" id="n-grants"></span></button></nav>
+<main>
+<section id="p-hosts" role="tabpanel"><h2>Hosts <button id="info" class="i" type="button" aria-label="About this page" aria-expanded="false" aria-controls="infotext" title="About this page">i</button></h2>
+ <div id="infotext" class="mut" hidden><p style="margin-top:0">Changes to keys or grants are <b>not</b> sent automatically: hosts show “pending” until you push the keys. The page does not refresh itself — use Refresh. Tick hosts to act on several at once.</p>
+ <p>Dot: <b style="color:var(--ok)">green</b> = last key push applied successfully, <b style="color:var(--bad)">red</b> = last push failed or got no reply within 30 s, <b>grey</b> = offline (hover for details); <b style="color:var(--warn)">amber</b> = waiting for a reply, or (hover: “Update in progress”) running the host’s update command. “Run updates” runs the <code>update_command</code> from the agent’s own config.toml (as root); it applies only to hosts that have one. After it finishes (or the host reboots and reconnects) the dot returns to green, or turns red if the command failed.</p></div>
+ <div class="bar" id="selbar"><span id="selcount" class="mut"></span><button id="pushsel" class="s">Push keys to selected</button><button id="updatesel" class="s">Run updates on selected</button><button id="removesel" class="d">Remove selected</button><span class="sp"></span><input type="search" id="q-hosts" class="q" placeholder="Search host or IP…" aria-label="Search hosts"></div>
+ <div id="hosts"></div>
+ <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap"><button id="pushall" class="s">Push keys to all hosts</button><button id="updateall" class="s">Run updates on all hosts</button><button id="removeall" class="d">Remove all hosts</button></div></section>
+<section id="p-keys" role="tabpanel" hidden><h2>Public keys</h2><div class="bar"><span class="sp"></span><input type="search" id="q-keys" class="q" placeholder="Search key name…" aria-label="Search keys"></div><div id="keys"></div>
+ <form id="addkey"><input name="name" placeholder="name (e.g. alice laptop)" required>
+ <textarea name="public_key" placeholder="ssh-ed25519 AAAA… comment" required></textarea><button>Add key</button></form></section>
+<section id="p-grants" role="tabpanel" hidden><h2>Grants — which key goes to which user on which host</h2><div class="bar"><span class="sp"></span><input type="search" id="q-grants" class="q" placeholder="Search key, user or host…" aria-label="Search grants"></div><div id="grants"></div>
+ <form id="addgrant"><select name="key_id" required></select><input name="unix_user" placeholder="unix user (e.g. root)" required>
+ <select name="host_id"></select><button>Grant</button></form></section>
+</main>
+<script>
+const $=s=>document.querySelector(s);
+let tok=sessionStorage.getItem('tok')||'';$('#tok').value=tok;
+// Run a button's action with visible feedback: spinner + disabled while it runs (and for at least
+// 300 ms, so even instant requests are noticeable). Also stops double-clicks.
+async function press(b,fn){
+  if(b.disabled)return;
+  b.classList.add('busy');b.disabled=true;
+  const min=new Promise(r=>setTimeout(r,300));
+  try{return await fn()}catch(e){fail(e)}
+  finally{await min;b.classList.remove('busy');b.disabled=false}
+}
+function h(tag,props,...kids){const e=document.createElement(tag);Object.assign(e,props||{});
+  if(tag==='button'&&props&&props.onclick){const f=props.onclick;e.onclick=ev=>press(e,()=>f.call(e,ev))}for(const k of kids.flat())if(k!=null)e.append(k.nodeType?k:document.createTextNode(k));return e}
+async function api(method,path,body){
+  const r=await fetch('/api'+path,{method,headers:{'X-Admin-Token':tok,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+  const t=await r.text();if(!r.ok)throw new Error(t||r.status);return t?JSON.parse(t):null}
+function fail(e){$('#err').textContent=e.message}
+const ago=t=>{if(!t)return'never';const s=Math.max(0,Date.now()/1e3-t|0);return s<90?s+'s ago':s<5400?(s/60|0)+'m ago':s<172800?(s/3600|0)+'h ago':(s/86400|0)+'d ago'};
+function table(head,rows){return h('table',{},h('thead',{},h('tr',{},head.map(x=>x&&x.tagName==='TH'?x:h('th',{},x)))),h('tbody',{},rows))}
+// ---- sorting (click a column header) and searching (client-side, no extra requests)
+const sortSt={hosts:{k:'host',d:1},keys:{k:null,d:1},grants:{k:null,d:1}};
+const cmp=(a,b)=>typeof a==='number'&&typeof b==='number'?a-b:String(a).localeCompare(String(b),undefined,{numeric:true,sensitivity:'base'});
+const sortBy=(rows,name,cols)=>{const s=sortSt[name],f=s.k&&cols[s.k];return f?[...rows].sort((a,b)=>s.d*cmp(f(a),f(b))):rows};
+function sth(name,key,label,title){
+  const s=sortSt[name],on=s.k===key;
+  const e=h('th',{className:'sortable',tabIndex:0,title:'Sort by '+(title||label),
+    onclick:()=>{sortSt[name]=on?{k:key,d:-s.d}:{k:key,d:1};render()},
+    onkeydown:ev=>{if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();e.click()}}},label,h('span',{className:'arr'},on?(s.d>0?'▲':'▼'):''));
+  e.setAttribute('aria-sort',on?(s.d>0?'ascending':'descending'):'none');return e}
+const matcher=id=>{const t=$(id).value.trim().toLowerCase().split(/\s+/).filter(Boolean);return hay=>!t.length||t.every(w=>hay.toLowerCase().includes(w))};
+const hostIps=x=>[...x.ips,x.remote_ip].filter((v,i,a)=>v&&a.indexOf(v)===i);
+let editing=null; // draft of the key being edited: {id,name,key}; survives refreshes
+function notice(t){$('#note').textContent=t;setTimeout(()=>{if($('#note').textContent===t)$('#note').textContent=''},8000)}
+function editRow(){
+  const n=h('input',{value:editing.name,size:20,oninput:e=>{editing.name=e.target.value}});
+  const t=h('textarea',{value:editing.key,rows:3,oninput:e=>{editing.key=e.target.value}});t.style.width='100%';
+  return h('tr',{},h('td',{},n),h('td',{},t),h('td',{},h('button',{onclick:saveKey},'Save'),' ',h('button',{className:'s',onclick:()=>{editing=null;load()}},'Cancel')))
+}
+async function saveKey(){
+  try{await api('PUT','/keys/'+editing.id,{name:editing.name,public_key:editing.key});editing=null;
+    notice('Key updated. Hosts that use it now show “pending” — push the keys to deploy the change.');load()}
+  catch(e){fail(e)}
+}
+let keysNow=[],grantsNow=[];
+async function load(){closeMenu();
+  try{$('#err').textContent='';
+  [hostsNow,keysNow,grantsNow]=await Promise.all([api('GET','/hosts'),api('GET','/keys'),api('GET','/grants')]);
+  const f=$('#addgrant');
+  f.key_id.replaceChildren(...keysNow.map(k=>h('option',{value:k.id},k.name)));
+  f.host_id.replaceChildren(h('option',{value:''},'All hosts'),...hostsNow.map(x=>h('option',{value:x.id},x.hostname)));
+  render();
+  }catch(e){fail(e)}}
+function render(){
+  closeMenu();
+  const hosts=hostsNow,keys=keysNow,grants=grantsNow;
+  const hn=Object.fromEntries(hosts.map(x=>[x.id,x.hostname]));
+  $('#n-hosts').textContent='('+hosts.length+')';$('#n-keys').textContent='('+keys.length+')';$('#n-grants').textContent='('+grants.length+')';
+
+  // hosts
+  const hm=matcher('#q-hosts');
+  const shown=sortBy(hosts.filter(x=>hm(x.hostname+' '+hostIps(x).join(' '))),'hosts',{
+    status:x=>({failed:0,updating:1,waiting:1,ok:2,idle:3,offline:4})[x.status]??5,
+    host:x=>x.hostname,ip:x=>hostIps(x)[0]||'',seen:x=>x.last_seen,state:x=>x.in_sync?1:0});
+  const vis=new Set(shown.map(x=>x.id));for(const id of [...selected])if(!vis.has(id))selected.delete(id); // never act on hidden hosts
+  visibleHosts=shown;
+  const all=h('input',{type:'checkbox',id:'selall',title:'Select all shown',onchange:e=>{for(const x of visibleHosts)e.target.checked?selected.add(x.id):selected.delete(x.id);
+    document.querySelectorAll('#hosts input.rowchk').forEach(c=>{c.checked=e.target.checked;c.closest('tr').classList.toggle('sel',e.target.checked)});syncSel()}});
+  $('#hosts').replaceChildren(!hosts.length?h('p',{className:'mut'},'No hosts registered yet.'):!shown.length?h('p',{className:'mut'},'No hosts match your search.'):
+   table([h('th',{className:'chk'},all),sth('hosts','status',h('span',{className:'g'},'●'),'status'),sth('hosts','host','Host'),sth('hosts','ip','IP'),sth('hosts','seen','Seen'),sth('hosts','state','State'),''],shown.map(x=>{
+    const bad=(x.results||[]).filter(r=>!r.ok);
+    const chk=h('input',{type:'checkbox',className:'rowchk',checked:selected.has(x.id),title:'Select '+x.hostname,onchange:e=>{e.target.checked?selected.add(x.id):selected.delete(x.id);e.target.closest('tr').classList.toggle('sel',e.target.checked);syncSel()}});
+    return h('tr',{className:selected.has(x.id)?'sel':''},h('td',{className:'chk'},chk),h('td',{className:'dotc'},h('span',{className:'dot '+x.status,title:x.status_detail})),
+      h('td',{},x.hostname,h('div',{className:'mut'},'#'+x.id+' · agent '+x.agent_version)),
+      h('td',{className:'m'},hostIps(x).join(', ')),
+      h('td',{},ago(x.last_seen)),
+      h('td',{},h('span',{className:x.in_sync?'ok':'warn'},x.in_sync?'in sync':'pending ('+(x.reported_revision||'no report')+' → '+x.desired_revision+')'),
+        bad.map(r=>h('div',{className:'bad'},r.user+': '+r.message))),
+      h('td',{style:'text-align:right;white-space:nowrap'},Object.assign(h('button',{className:'s more',title:'Actions for '+x.hostname,'aria-haspopup':'menu','aria-label':'Actions for '+x.hostname},'⋯'),
+        {onclick:ev=>{ev.stopPropagation();openMenu(ev.currentTarget,x)}})))
+  })));
+  syncSel();
+
+  // public keys
+  const km=matcher('#q-keys');
+  const kshown=sortBy(keys.filter(k=>(editing&&editing.id===k.id)||km(k.name+' '+k.public_key)),'keys',{name:k=>k.name,key:k=>k.public_key});
+  $('#keys').replaceChildren(!keys.length?h('p',{className:'mut'},'No keys yet.'):!kshown.length?h('p',{className:'mut'},'No keys match your search.'):
+   table([sth('keys','name','Name'),sth('keys','key','Key'),''],kshown.map(k=>editing&&editing.id===k.id?editRow():h('tr',{},h('td',{},k.name),h('td',{className:'m'},k.public_key.slice(0,60)+'…'),
+    h('td',{},h('button',{className:'s',onclick:()=>{editing={id:k.id,name:k.name,key:k.public_key};render()}},'Edit'),' ',
+      h('button',{className:'d',onclick:()=>confirm('Delete key "'+k.name+'" and all its grants?')&&api('DELETE','/keys/'+k.id).then(load,fail)},'Delete'))))));
+
+  // grants
+  const hostName=g=>g.host_id==null?'ALL HOSTS':(hn[g.host_id]||'#'+g.host_id);
+  const gm=matcher('#q-grants');
+  const gshown=sortBy(grants.filter(g=>gm(g.key_name+' '+g.unix_user+' '+hostName(g))),'grants',{key:g=>g.key_name,user:g=>g.unix_user,host:hostName});
+  $('#grants').replaceChildren(!grants.length?h('p',{className:'mut'},'No grants yet.'):!gshown.length?h('p',{className:'mut'},'No grants match your search.'):
+   table([sth('grants','key','Key'),sth('grants','user','Unix user'),sth('grants','host','Host'),''],gshown.map(g=>h('tr',{},h('td',{},g.key_name),h('td',{className:'m'},g.unix_user),
+    h('td',{},hostName(g)),
+    h('td',{},h('button',{className:'d',onclick:()=>api('DELETE','/grants/'+g.id).then(load,fail)},'Revoke'))))));
+}
+for(const t of ['hosts','keys','grants'])$('#q-'+t).oninput=render;
+// After a push, look once now and once when the agents have had time to answer.
+function afterPush(){load();setTimeout(load,4000)}
+function pushed(r,what){afterPush();
+  if(r.notified<1)fail(new Error(what?what+' is not connected: nothing was sent.':'No host is connected: nothing was sent.'))}
+// ---- selection and bulk actions
+const selected=new Set();let hostsNow=[],visibleHosts=[];
+function syncSel(){
+  const n=selected.size,total=visibleHosts.length;
+  $('#selcount').textContent=n?n+' of '+total+' selected':'';
+  for(const id of ['pushsel','updatesel','removesel'])$('#'+id).disabled=!n;
+  const a=$('#selall');if(a){a.checked=total>0&&n===total;a.indeterminate=n>0&&n<total;a.closest('th').classList.add('chk')}
+}
+const selIds=()=>[...selected];
+function pushedMany(r,ids){afterPush();
+  if(r.notified<1)fail(new Error('None of the selected hosts is connected: nothing was sent.'));
+  else if(r.notified<ids.length)notice('Keys pushed to '+r.notified+' of '+ids.length+' selected host(s); the others are offline.')}
+let menuEl=null;
+function closeMenu(){if(menuEl){menuEl.remove();menuEl=null}}
+function openMenu(btn,x){
+  const again=menuEl&&menuEl.dataset.host==x.id;closeMenu();if(again)return;
+  const item=(label,cls,fn,dis)=>h('button',{className:cls||'',role:'menuitem',disabled:!!dis,onclick:()=>{closeMenu();fn()}},label);
+  const m=h('div',{className:'menu',role:'menu'},
+    item('Push keys now','',()=>api('POST','/push',{host_ids:[x.id]}).then(r=>pushed(r,x.hostname),fail)),
+    x.can_update?item(x.status==='updating'?'Update (in progress)':'Run update','',
+      ()=>confirm('Run the update command on '+x.hostname+' now? It may reboot the host.')&&api('POST','/update',{host_ids:[x.id]}).then(r=>updated(r,x.hostname),fail),x.status==='updating'):'',
+    item('Remove host','d',()=>confirm('Remove '+x.hostname+' and its grants?')&&api('DELETE','/hosts/'+x.id).then(load,fail)));
+  m.dataset.host=x.id;document.body.append(m);menuEl=m;
+  const r=btn.getBoundingClientRect(),w=m.offsetWidth,hh=m.offsetHeight;
+  m.style.left=Math.max(4,Math.min(r.right-w,innerWidth-w-4))+'px';
+  m.style.top=(r.bottom+hh+8>innerHeight?Math.max(4,r.top-hh-4):r.bottom+4)+'px';
+  m.querySelector('button:not(:disabled)')?.focus();
+}
+document.addEventListener('click',e=>{if(menuEl&&!menuEl.contains(e.target))closeMenu()});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenu()});
+addEventListener('resize',closeMenu);addEventListener('scroll',closeMenu,true);
+function updated(r,what){load();
+  if(r.started<1)fail(new Error(what?what+' cannot be updated: it is offline, already updating, or has no update_command.':'No host could be updated.'));
+  else if(!what&&r.skipped.length)notice('Started on '+r.started+' host(s). Skipped (offline, busy or no update_command): '+r.skipped.join(', ')+'.')}
+$('#pushsel').onclick=()=>{const ids=selIds();return api('POST','/push',{host_ids:ids}).then(r=>pushedMany(r,ids),fail)};
+$('#updatesel').onclick=()=>{const ids=selIds();
+  return confirm('Run the update command on '+ids.length+' selected host(s) now? They may reboot.')&&api('POST','/update',{host_ids:ids}).then(r=>updated(r,null),fail)};
+$('#removesel').onclick=async()=>{const ids=selIds();
+  if(!confirm('Remove '+ids.length+' selected host(s) and their grants?\n\nAgents that are still running will register again by themselves as new hosts.'))return;
+  try{for(const id of ids){await api('DELETE','/hosts/'+id);selected.delete(id)}notice('Removed '+ids.length+' host(s).')}catch(e){fail(e)}load()};
+// ---- tabs
+function showTab(name){
+  for(const t of ['hosts','keys','grants']){
+    const on=t===name;$('#p-'+t).hidden=!on;$('#tab-'+t).setAttribute('aria-selected',on)}
+  closeMenu();sessionStorage.setItem('tab',name)}
+for(const t of ['hosts','keys','grants'])$('#tab-'+t).onclick=()=>showTab(t);
+showTab('hosts');
+$('#info').onclick=()=>{const t=$('#infotext'),show=t.hidden;t.hidden=!show;$('#info').setAttribute('aria-expanded',show)};
+$('#refresh').onclick=()=>load();
+$('#login').onclick=()=>{tok=$('#tok').value;sessionStorage.setItem('tok',tok);load()};
+$('#removeall').onclick=async()=>{
+  try{const hs=await api('GET','/hosts');
+    if(!hs.length){alert('There are no hosts to remove.');return}
+    if(!confirm('Remove ALL '+hs.length+' host(s) and the grants that are specific to a single host?\n\nKeys and "all hosts" grants are kept. Agents that are still running will register again by themselves as new hosts.'))return;
+    const r=await api('DELETE','/hosts');notice('Removed '+r.removed+' host(s).');load()}
+  catch(e){fail(e)}};
+$('#updateall').onclick=()=>confirm('Run the update command on EVERY host that has one, all at once? Hosts may reboot.')&&api('POST','/update',{}).then(r=>updated(r,null),fail);
+$('#pushall').onclick=()=>api('POST','/push',{}).then(r=>pushed(r,r.notified>1?r.notified+' hosts':null),fail);
+$('#addkey').onsubmit=e=>{e.preventDefault();const f=e.target;return press(f.querySelector('button'),()=>api('POST','/keys',{name:f.name.value,public_key:f.public_key.value}).then(()=>{f.reset();notice('Key added.');load()},fail))};
+$('#addgrant').onsubmit=e=>{e.preventDefault();const f=e.target;return press(f.querySelector('button'),()=>api('POST','/grants',{key_id:+f.key_id.value,unix_user:f.unix_user.value,host_id:f.host_id.value?+f.host_id.value:null}).then(()=>{notice('Grant added. Hosts show “pending” until you press Push.');load()},fail))};
+for(const id of ['login','refresh','pushall','updateall','removeall','pushsel','updatesel','removesel']){const b=$('#'+id),f=b.onclick;b.onclick=ev=>press(b,()=>f.call(b,ev))}
+if(tok)load();
+</script></body></html>

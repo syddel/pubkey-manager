@@ -1,0 +1,20 @@
+[Unit]
+Description=pubkey-manager central server
+After=network-online.target
+
+[Service]
+# Put PKM_ADMIN_TOKEN, PKM_ENROLL_TOKEN (and optionally PKM_LISTEN, PKM_TRUST_PROXY=1) in this file, mode 0600.
+EnvironmentFile=/etc/pubkey-server/env
+Environment=PKM_DB=/var/lib/pubkey-server/pubkey.db
+# For built-in TLS (self-signed OK): set PKM_LISTEN=0.0.0.0:8443 and the two PKM_TLS_* vars below
+# (readable by the service; DynamicUser: use LoadCredential= or chmod/chgrp accordingly).
+# Environment=PKM_TLS_CERT=/etc/pubkey-server/tls/server.crt
+# Environment=PKM_TLS_KEY=/etc/pubkey-server/tls/server.key
+Environment=PKM_LISTEN=127.0.0.1:8080
+ExecStart=/usr/local/bin/pubkey-server
+DynamicUser=yes
+StateDirectory=pubkey-server
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

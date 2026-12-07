@@ -1,0 +1,33 @@
+# /etc/pubkey-agent/config.toml  (chmod 600)
+
+# Central server. Always use https:// (the agent warns on plain http://).
+server_url = "https://keys.example.com"
+
+# Shared enrollment secret; only used the first time (or after re-imaging).
+# After that the agent uses its own per-host token stored in state_file.
+enroll_token = "CHANGE-ME-same-as-server-PKM_ENROLL_TOKEN"
+
+# --- Self-signed / private certificates (e.g. on a LAN). Use at most ONE of these: ---
+# Trust only this certificate (copy server.crt from `pubkey-server gen-cert` to the host):
+# ca_file = "/etc/pubkey-agent/server.crt"
+# ...or pin the server certificate by SHA-256 fingerprint (printed by gen-cert / server startup):
+# server_cert_sha256 = "2df801318df3bc16b56a72b6831d0658e8355745c9e967a2a944494e49bcb92a"
+# With neither, public CA roots are used.
+
+# state_file = "/var/lib/pubkey-agent/state.json"
+# The agent is silent when idle: it syncs at start-up and when the server pushes UPDATE.
+# resync_interval_secs = 0        # >0 = also re-sync on a timer (default: never)
+# keepalive_secs = 0              # >0 = TCP keepalive on the push connection, for agents behind a
+#                                 # NAT/firewall that drops idle connections (e.g. 900). Default: none
+
+# Local safety policy: enforced by the agent, regardless of what the server says.
+# allow_users = ["root", "deploy"]   # if set, ONLY these users can ever be managed
+# deny_users  = ["nobody"]
+
+# Optional: lets the web UI's "Update" / "Update all hosts" buttons run this command on this host,
+# as root, via /bin/sh -c. The command lives ONLY here: the server can trigger it but can never
+# send a command. Use non-interactive flags (-y) so nothing waits for input. While it runs the
+# host's dot is amber ("Update in progress"); it turns green again once it finishes (or the host
+# has rebooted and reconnected) and red if the command exits non-zero or times out.
+# update_command = "apt-get update && apt-get -y upgrade && apt-get -y dist-upgrade && apt-get -y autoremove && reboot"
+# update_timeout_secs = 7200      # the command is killed after this long (default 2 hours)

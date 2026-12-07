@@ -1,0 +1,25 @@
+[Unit]
+Description=pubkey-manager agent (SSH key distribution)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# Wait (up to 120 s) until the server actually accepts connections, instead of trusting
+# network-online.target, which on many systems is reached before the network is usable.
+# "-" = ignore failure, so an older agent binary without this flag still starts normally.
+ExecStartPre=-/usr/local/bin/pubkey-agent --config /etc/pubkey-agent/config.toml --wait-network 120
+TimeoutStartSec=150
+ExecStart=/usr/local/bin/pubkey-agent --config /etc/pubkey-agent/config.toml
+Restart=always
+RestartSec=5
+# Needs root to write other users' ~/.ssh/authorized_keys and chown them.
+StateDirectory=pubkey-agent
+# No filesystem sandbox (ProtectSystem etc.): the optional update_command in config.toml must be
+# able to run apt/dnf/pacman as root and write anywhere. Without an update_command you can
+# harden this unit again, e.g. NoNewPrivileges=yes, ProtectSystem=strict and
+# ReadWritePaths=-/home -/root /var/lib/pubkey-agent
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target
