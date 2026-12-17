@@ -102,9 +102,15 @@ fi
 if (( have_systemd )); then
     say "Enabling and starting the service"
     systemctl daemon-reload
-    systemctl enable --now pubkey-agent.service
-    sleep 2
+    systemctl enable pubkey-agent.service
+    # --no-block: the unit first waits (up to 120 s) for the server to be reachable, which would
+    # otherwise make this script appear to hang when the server cannot be reached yet.
+    systemctl start --no-block pubkey-agent.service
+    sleep 3
     systemctl --no-pager --lines=8 status pubkey-agent.service || true
+    if systemctl show -p ActiveState --value pubkey-agent.service | grep -q activating; then
+        warn "the agent is still waiting for the server to become reachable (up to 120 s); check:  journalctl -u pubkey-agent -f"
+    fi
     echo
     echo "Follow the log with:  journalctl -u pubkey-agent -f"
 else

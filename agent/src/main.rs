@@ -6,10 +6,16 @@
 //! for missed notifications.
 
 mod authkeys;
+mod exec;
+mod jobs;
+mod metrics;
+mod pkg;
+mod services;
 mod tls;
 mod update;
+mod users;
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use pubkey_common::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -69,9 +75,100 @@ struct Config {
     /// Kill the update command if it runs longer than this (default 2 hours).
     #[serde(default = "default_update_timeout")]
     update_timeout_secs: u64,
+    /// How often to send resource metrics (CPU, memory, disk and network I/O) to the server for the
+    /// dashboard: e.g. "10s", "30s", "1m", "5m", "1h", "5h", "1d". "off" disables. Default 1m.
+    #[serde(default = "default_metrics_interval")]
+    metrics_interval: String,
+    /// Let the web UI install / remove / list packages on this host (off unless set).
+    #[serde(default)]
+    allow_packages: bool,
+    /// Let the web UI start / stop / restart / enable / disable / list systemd services.
+    #[serde(default)]
+    allow_services: bool,
+    /// Let the web UI list, add, remove, disable and enable local user accounts.
+    #[serde(default)]
+    allow_user_management: bool,
+    /// Extra services that may never be stopped, restarted or disabled remotely (sshd, networking,
+    /// the agent itself and similar are always protected).
+    #[serde(default)]
+    protected_services: Vec<String>,
+    /// If non-empty, only these services can be managed.
+    #[serde(default)]
+    service_allowlist: Vec<String>,
+    /// Extra packages that may never be removed remotely (sudo, openssh, systemd... always are).
+    #[serde(default)]
+    protected_packages: Vec<String>,
+    #[serde(skip)]
+    metrics_secs: u64,
+    #[serde(skip)]
+    policy: Arc<jobs::Policy>,
     #[serde(skip)]
     tls: Option<Arc<rustls::ClientConfig>>,
 }
+fn default_metrics_interval() -> String {
+    "1m".into()
+}
+
+/// "10s", "5m", "1h", "1d" or plain seconds; "off"/"0"/"none" = 0 (disabled).
+fn parse_interval(s: &str) -> Result<u64, String> {
+    let t = s.trim().to_lowercase();
+    if t.is_empty() || ["off", "none", "no", "false", "0"].contains(&t.as_str()) {
+        return Ok(0);
+    }
+    let (num, mult) = match t.chars().last() {
+        Some('s') => (&t[..t.len() - 1], 1),
+        Some('m') => (&t[..t.len() - 1], 60),
+        Some('h') => (&t[..t.len() - 1], 3600),
+        Some('d') => (&t[..t.len() - 1], 86400),
+        _ => (t.as_str(), 1),
+    };
+    let n: u64 = num.trim().parse().map_err(|_| format!("invalid interval '{s}' (use e.g. 30s, 5m, 1h or off)"))?;
+    let secs = n * mult;
+    if !(1..=7 * 86400).contains(&secs) {
+        return Err(format!("interval '{s}' out of range (1s to 7d)"));
+    }
+    Ok(secs)
+}
+
+fn os_name() -> String {
+    fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_string())))
+        .unwrap_or_default()
+}
+
+fn capabilities(cfg: &Config) -> Capabilities {
+    Capabilities {
+        packages: cfg.policy.packages.map(String::from),
+        services: cfg.policy.services,
+        users: cfg.policy.users,
+        metrics_secs: cfg.metrics_secs,
+        os: os_name(),
+    }
+}
+
+fn build_policy(cfg: &Config) -> jobs::Policy {
+    let packages = if cfg.allow_packages {
+        let m = pkg::detect();
+        if m.is_none() {
+            log!("WARNING: allow_packages is set but no supported package manager (apt, dnf, yum, pacman, zypper, apk) was found");
+        }
+        m
+    } else {
+        None
+    };
+    jobs::Policy {
+        packages,
+        services: cfg.allow_services,
+        users: cfg.allow_user_management,
+        allow_users: cfg.allow_users.clone(),
+        deny_users: cfg.deny_users.clone(),
+        protected_services: cfg.protected_services.clone(),
+        service_allowlist: cfg.service_allowlist.clone(),
+        protected_packages: cfg.protected_packages.clone(),
+    }
+}
+
 fn default_update_timeout() -> u64 {
     7200
 }
@@ -179,6 +276,7 @@ async fn register(cfg: &Config, http: &reqwest::Client, state: &mut State) -> Re
             ips: local_ips(&cfg.server_url),
             agent_version: VERSION.into(),
             can_update: cfg.update_command.as_deref().map_or(false, |c| !c.trim().is_empty()),
+            caps: capabilities(cfg),
         };
         let mut rb = http.post(cfg.url("/agent/v1/register")).json(&req);
         if let Some(t) = &state.token {
@@ -369,6 +467,14 @@ enum Listen {
 
 /// Hold the push channel open and sync whenever the server sends UPDATE.
 /// While idle this sends and receives nothing (no application pings).
+/// Current identity for the server's host list. `local_ips` runs a command and may resolve DNS,
+/// so it stays off the async threads.
+async fn current_hello(cfg: &Config) -> Hello {
+    let url = cfg.server_url.clone();
+    let ips = tokio::task::spawn_blocking(move || local_ips(&url)).await.unwrap_or_default();
+    Hello { hostname: hostname(), ips, agent_version: VERSION.into() }
+}
+
 async fn listen(cfg: &Config, http: &reqwest::Client, state: &mut State) -> Listen {
     use socket2::{SockRef, TcpKeepalive};
     let dropped = |msg: String| {
@@ -409,8 +515,30 @@ async fn listen(cfg: &Config, http: &reqwest::Client, state: &mut State) -> List
     if let Some(t) = tick.as_mut() {
         t.tick().await; // first tick is immediate
     }
+    // Tell the server who we are on every connect (after a reboot the IP may have changed), and
+    // again whenever the addresses change while connected.
+    let mut last_hello = current_hello(cfg).await;
+    let msg = serde_json::to_string(&ClientMessage::Hello(last_hello.clone())).unwrap();
+    if ws.send(Message::Text(msg.into())).await.is_err() {
+        return dropped("push channel: cannot send hello".into());
+    }
+    let mut sampler = (cfg.metrics_secs > 0).then(metrics::Sampler::new);
+    let mut next_metric = tokio::time::Instant::now() + Duration::from_secs(2); // first sample soon, then every interval
     loop {
         tokio::select! {
+            _ = async { if sampler.is_some() { tokio::time::sleep_until(next_metric).await } else { std::future::pending::<()>().await } } => {
+                if let Some(sm) = sampler.as_mut() {
+                    let msg = serde_json::to_string(&ClientMessage::Metrics(sm.sample())).unwrap();
+                    if ws.send(Message::Text(msg.into())).await.is_err() { log!("push channel: cannot send metrics"); break; }
+                    next_metric = tokio::time::Instant::now() + Duration::from_secs(cfg.metrics_secs);
+                    let now = current_hello(cfg).await;
+                    if now != last_hello {
+                        let msg = serde_json::to_string(&ClientMessage::Hello(now.clone())).unwrap();
+                        if ws.send(Message::Text(msg.into())).await.is_err() { log!("push channel: cannot send hello"); break; }
+                        last_hello = now;
+                    }
+                }
+            },
             msg = ws.next() => match msg {
                 Some(Ok(Message::Text(t))) => match serde_json::from_str::<ServerMessage>(&t) {
                     Ok(ServerMessage::Update) => {
@@ -436,6 +564,26 @@ async fn listen(cfg: &Config, http: &reqwest::Client, state: &mut State) -> List
                             }
                             _ => log!("RUN-UPDATE received but no update_command is configured; ignoring"),
                         }
+                    }
+                    Ok(ServerMessage::Job { id, op }) => {
+                        let pol = cfg.policy.clone();
+                        let (url, http, token) = (cfg.url("/agent/v1/job-result"), http.clone(), state.token.clone());
+                        tokio::spawn(async move {
+                            log!("job {id}: {}", op.summary());
+                            let (ok, output) = jobs::run(&pol, op).await;
+                            log!("job {id}: {}", if ok { "ok" } else { "FAILED" });
+                            let Some(token) = token else { return };
+                            for attempt in 1..=3u64 {
+                                let r = http.post(&url).bearer_auth(&token).json(&JobResult { id, ok, output: output.clone() }).send().await.and_then(|r| r.error_for_status());
+                                match r {
+                                    Ok(_) => return,
+                                    Err(e) => {
+                                        log!("job {id}: cannot report result (attempt {attempt}): {}", chain(&e));
+                                        tokio::time::sleep(Duration::from_secs(5 * attempt)).await;
+                                    }
+                                }
+                            }
+                        });
                     }
                     Err(e) => log!("ignoring unknown server message: {e}"),
                 },
@@ -500,6 +648,11 @@ async fn main() {
         std::process::exit(2);
     }
     cfg.tls = Some(Arc::new(tls.clone()));
+    cfg.metrics_secs = parse_interval(&cfg.metrics_interval).unwrap_or_else(|e| {
+        eprintln!("error: metrics_interval: {e}");
+        std::process::exit(2)
+    });
+    cfg.policy = Arc::new(build_policy(&cfg));
     let mut state = State::load(&cfg.state_file);
     let http = reqwest::Client::builder()
         .use_preconfigured_tls(tls)
@@ -569,6 +722,16 @@ fn usage() -> ! {
 mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn intervals() {
+        for (i, secs) in [("10s", 10), ("30s", 30), ("1m", 60), ("5m", 300), ("1h", 3600), ("5h", 18000), ("1d", 86400), ("45", 45), (" 2M ", 120), ("off", 0), ("0", 0), ("", 0)] {
+            assert_eq!(parse_interval(i), Ok(secs), "{i}");
+        }
+        for bad in ["abc", "-5s", "8d", "1.5m", "m"] {
+            assert!(parse_interval(bad).is_err(), "{bad}");
+        }
+    }
 
     fn a(s: &str) -> SocketAddr {
         s.parse().unwrap()

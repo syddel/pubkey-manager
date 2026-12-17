@@ -31,3 +31,19 @@ enroll_token = "CHANGE-ME-same-as-server-PKM_ENROLL_TOKEN"
 # has rebooted and reconnected) and red if the command exits non-zero or times out.
 # update_command = "apt-get update && apt-get -y upgrade && apt-get -y dist-upgrade && apt-get -y autoremove && reboot"
 # update_timeout_secs = 7200      # the command is killed after this long (default 2 hours)
+
+# --- Dashboard and remote management (all optional; the server can never enable these remotely) ---
+# How often to send CPU / RAM / disk / network metrics to the dashboard: 10s, 30s, 1m, 5m, 1h, 5h, 1d...
+# or "off" for none (completely silent when idle). Default: 1m.
+# metrics_interval = "1m"
+
+# Let the web UI manage this host (each defaults to false):
+# allow_packages = true          # install / remove / list packages (apt, dnf, yum, pacman, zypper, apk)
+# allow_services = true          # start / stop / restart / enable / disable / list systemd services
+# allow_user_management = true   # list / add / remove / disable / enable local users
+
+# Extra local guards (sshd, networking, the agent, sudo, openssh, systemd ... are always protected):
+# protected_services = ["postgresql"]   # may never be stopped / restarted / disabled remotely
+# service_allowlist  = []               # if non-empty, ONLY these services can be managed
+# protected_packages = ["postgresql"]   # may never be removed remotely
+# (allow_users / deny_users above also apply to user management)

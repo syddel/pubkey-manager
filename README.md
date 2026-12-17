@@ -1,6 +1,6 @@
 # pubkey-manager
 
-Automatically deploy SSH public keys to a fleet of Linux servers.
+Deploy SSH public keys, and manage users, packages and services on a fleet of Linux servers. Includes a simple dashboard to monitor servers.
 
 ```
  admin (web UI / REST)            ┌──────────── server host A ───┐
@@ -14,8 +14,8 @@ Automatically deploy SSH public keys to a fleet of Linux servers.
 
 * **agent** (`pubkey-agent`, single static-able Rust binary) — reads a small TOML config, registers
   itself (hostname + IP) on every boot, applies its keys, and keeps a WebSocket open to receive
-  `UPDATE` pushes. It never polls. Agents only make
-  *outbound* connections, so they work behind NAT/firewalls.
+  pushes. It never polls; it sends resource metrics at an interval you choose (`metrics_interval`).
+  Agents only make *outbound* connections, so they work behind NAT/firewalls.
 * **server** (`pubkey-server`) — stores hosts, public keys and *grants* (key → unix user → one host or
   all hosts), serves a web UI at `/`, a REST API, and pushes `UPDATE` to one, several or all hosts.
   Editing keys or grants only changes the database (hosts show "pending"); nothing is sent until an
@@ -27,16 +27,21 @@ Automatically deploy SSH public keys to a fleet of Linux servers.
   The first time the agent replaces a file that held other keys it saves a one-time copy as
   `~/.ssh/authorized_keys.pre-pubkey-manager`. Users the server has never mentioned are not touched.
 
-## Network traffic: deliberately quiet
+## Network traffic
 
-An idle system sends **nothing**. Measured with the agent and server idle for 100 seconds: 0 bytes.
+Key distribution itself is quiet: no polling, heartbeats or periodic re-sync. The only recurring traffic
+is the **metrics** feed for the dashboard (one small JSON message every `metrics_interval`, default
+`1m`, over the already-open WebSocket). Set `metrics_interval = "off"` in an agent's config for a
+completely silent idle network (the dashboard then has no data for that host). The sections below
+describe the traffic without metrics.
 
 | When | What happens |
 |---|---|
-| Agent starts (boot) | One registration + one key sync (~4 small requests, ~2 KB), then it opens the push connection |
+| Agent starts (boot) | One registration + one key sync (~4 small requests, ~2 KB), then it opens the push connection and sends a `hello` with its current hostname and IPs |
 | Admin presses **Push keys** | Server sends a tiny `UPDATE`; the agent fetches its keys and reports back |
 | Server restarts / connection drops | The agent reconnects (one handshake, back-off up to 5 min while the server is down). It does **not** re-sync; press Push keys if you need to |
-| Anything else | Silence: no heartbeats, no polling, no periodic re-sync, and the web UI does not auto-refresh |
+| Every `metrics_interval` (default 1 m) | The agent pushes a resource sample (and a new `hello` if its IPs changed). The server never polls the agents |
+| Anything else | Silence: no periodic re-sync |
 
 Trade-offs of being this quiet:
 * A host that lost power may still count as connected (and show amber, then red) until its TCP
@@ -66,6 +71,54 @@ update_command = "apt-get update && apt-get -y upgrade && apt-get -y dist-upgrad
 * The agent's systemd unit no longer sandboxes the filesystem (`ProtectSystem` etc. were removed),
   otherwise the update could not write to `/usr`, `/var`, … Reinstall the unit when upgrading.
 
+## Dashboard, packages, services and users
+
+All of these are **off unless the agent's own `config.toml` allows them**, so a compromised server
+cannot switch a feature on for a host (the host table, Manage tab and API report which are enabled).
+
+```toml
+metrics_interval = "1m"        # 10s, 30s, 1m, 5m, 1h, 5h, 1d ... or "off". Default 1m
+allow_packages = true          # install / remove / list packages (apt, dnf, yum, pacman, zypper, apk)
+allow_services = true          # start / stop / restart / reload / enable / disable / list systemd services
+allow_user_management = true   # list / add / remove / disable / enable local users
+```
+
+* **Dashboard** — CPU, RAM, disk space, disk I/O, network I/O and load for every host, with history
+  (1 h – 30 d, kept for `PKM_METRICS_RETENTION_DAYS`, default 30). Agents push a sample every
+  `metrics_interval`; samples come from `/proc` (no extra software on the hosts).
+* **Manage** tab — pick a host (or the hosts ticked on the Hosts tab for install/remove/start/stop/add-user
+  actions) and use the sub-tabs:
+  * *Packages*: list what is installed, install or remove (optionally purge). Package manager is
+    detected automatically (Arch `pacman`, Debian/Ubuntu/Raspberry Pi OS `apt`, Fedora/RHEL family
+    `dnf`/`yum`, openSUSE `zypper`, Alpine `apk`). Removing sudo, openssh, systemd, the C library,
+    the package manager itself and similar is always refused.
+  * *Services*: list units with state, start/stop/restart/enable/disable/status. `sshd`, networking, D-Bus,
+    logind and `pubkey-agent` itself cannot be stopped, restarted or disabled remotely.
+  * *Users*: list accounts, add (shell, groups, home), disable/enable (account expiry: blocks every
+    login including SSH keys, and ends active sessions), remove (optionally with the home directory).
+    root and system accounts (uid < 1000) are never touched; `allow_users`/`deny_users` apply.
+  * *History*: every job with its result and full output.
+* Everything runs through **typed, validated operations** — the server cannot send a shell command. Names
+  are checked on the server and again on the agent, programs are executed without a shell, and each job
+  has a time limit and its output is stored (and shown in the UI). Extra local guards:
+  `protected_services`, `service_allowlist`, `protected_packages` in the agent config.
+* Hosts offline when you press the button fail immediately ("the host is offline"); nothing is queued.
+
+## Admin accounts and audit log
+
+Besides the break-glass `PKM_ADMIN_TOKEN` (type it into the *password* box with the username left blank),
+the server supports named accounts with passwords (argon2id) and two roles:
+
+| Role | Can |
+|---|---|
+| `admin` | everything, including accounts and the audit log |
+| `viewer` | read-only: hosts, dashboard, listings (installed packages/services/users), job history; no changes |
+
+Create the first account from the **Accounts** tab after signing in with the admin token (or
+`POST /api/admins`). Sessions last 12 hours and are stored server-side; five wrong passwords lock a
+username for 5 minutes. The **Audit log** records sign-ins and every change (keys, grants, pushes,
+updates, jobs, host and account changes) with who did it.
+
 ## Host status dot
 
 | Dot | Meaning |
@@ -75,8 +128,25 @@ update_command = "apt-get update && apt-get -y upgrade && apt-get -y dist-upgrad
 | ⚪ grey | Offline: the agent has no open connection (a push cannot reach it), or it is connected but has applied nothing yet |
 | 🟠 amber | Transient: a push was sent and the reply has not arrived yet, **or** the host is running its update command (hover: “Update in progress”; stays amber while the host reboots) |
 
-Hover over a dot for the exact reason. The page refreshes once right after a push and once 4 s later;
-otherwise use **Refresh**.
+Hover over a dot for the exact reason.
+
+### Live updates
+
+The web page updates itself: the server pushes a tiny "something changed" event to every open
+tab (Server-Sent Events, `GET /api/events`) whenever an agent connects, disconnects, registers,
+reports, finishes an update or sends metrics, and whenever keys, grants or hosts are changed. The
+page then reloads only what it needs, so a rebooted host turns grey and green again, and its
+IP, Seen and State columns follow, without pressing **Refresh**. The small dot beside your name is
+green while the live stream is connected (if it is grey, use **Refresh**). The Dashboard updates
+the same way (choose *manually* in its Update box to stop that).
+
+**Faster offline detection:** an agent that reports metrics and then falls silent (power loss,
+cable pulled, frozen machine) is dropped after three missed samples plus 10 s, at least 30 s — so
+its dot turns grey within about 30 s–4 min instead of waiting for TCP to give up. Agents with
+`metrics_interval = "off"` cannot be judged this way.
+
+Behind Apache, `/api/events` needs `flushpackets=on` and a long timeout; see
+`deploy/apache-pubkey.conf`. (nginx: `proxy_buffering off; proxy_read_timeout 1d;` for that path.)
 
 ## Build
 
@@ -144,7 +214,7 @@ systemctl enable --now pubkey-agent
 
 ## Use it
 
-Open the server URL, paste the admin token, then add keys, grant them (e.g. key *alice* → user
+Open the server URL, sign in (blank username + the admin token, or a named account), then add keys, grant them (e.g. key *alice* → user
 `root` on host *web-1*, or on *all hosts*) and watch hosts turn "in sync". Same via REST
 (`Authorization: Bearer $PKM_ADMIN_TOKEN` (or `X-Admin-Token: $PKM_ADMIN_TOKEN`)):
 
@@ -156,7 +226,12 @@ Open the server URL, paste the admin token, then add keys, grant them (e.g. key 
 | `GET/POST /api/keys`, `PUT /api/keys/{id}`, `DELETE /api/keys/{id}` | `{"name","public_key"}`; `PUT` takes either or both fields. Editing a key changes it for every grant that uses it; hosts show "pending" until pushed |
 | `GET/POST /api/grants`, `DELETE /api/grants/{id}` | `{"key_id","unix_user","host_id"?}` (omit `host_id` = all hosts) |
 | `POST /api/update` | `{"host_ids":[1,2]}` or `{}` for all — run each host's own `update_command`; returns `{"started":n,"skipped":[hostnames]}` |
-| `POST /api/push` | `{"host_ids":[1,2]}` or `{}` for all — send an UPDATE now |
+| `POST /api/push` | `{"host_ids":[1,2]}` or `{}` for all — push the keys now |
+| `POST /api/login` | `{"username","password"}` → `{"token",...}`; send the token as `X-Admin-Token` / Bearer. `GET /api/me`, `POST /api/logout`, `POST /api/me/password` |
+| `GET/POST /api/admins`, `PUT/DELETE /api/admins/{id}` | accounts (admin only): `{"username","password","role"}`; `PUT` takes `password`, `role`, `disabled` |
+| `GET /api/audit?limit=` | audit log (admin only) |
+| `POST /api/jobs` | `{"host_ids":[1],"op":{"op":"pkg_install","names":["htop"]}}` — also `pkg_remove`, `pkg_list`, `service_action`, `service_list`, `user_list`, `user_add`, `user_remove`, `user_disable`, `user_enable`; returns job ids. `GET /api/jobs?host_id=&limit=`, `GET /api/jobs/{id}` (with output) |
+| `GET /api/metrics/latest`, `GET /api/hosts/{id}/metrics?range=1h\|6h\|24h\|7d\|30d` | dashboard data |
 
 ## Security model
 
@@ -170,11 +245,17 @@ Open the server URL, paste the admin token, then add keys, grant them (e.g. key 
   `root`). The server is still a high-value target: protect the admin token and put it behind TLS.
 * Transport: with TLS enabled, tokens and keys are encrypted and the agent authenticates the server
   (CA file or fingerprint pin), so a LAN attacker can't impersonate it or sniff the admin token.
+* The management features (packages, services, users, update command) make the server a root-level
+  control plane for every host that enables them: anyone who controls the server or an admin
+  account can change those hosts. Enable them only where you want that, keep admin accounts few,
+  prefer `viewer` for read-only needs, and keep the server behind TLS. Each agent decides locally
+  what it allows; operations are typed and validated, never shell strings.
 * Known limits: a user racing the agent could swap `~/.ssh` for a symlink between the check and the
   write (mitigated, not eliminated); users are resolved through `getent`, so they must be resolvable
-  on the host; the web UI is single-admin-token (no per-user accounts/audit log yet).
+  on the host.
 
 ## Development
 
-`cargo test` (key validation, authorized_keys replacement, file-permission and symlink handling).
+`cargo test` (key validation, authorized_keys replacement, file-permission and symlink handling, job
+validation, package/service/user logic, metrics parsing, accounts).
 Layout: `common/` protocol + validation, `server/`, `agent/`.
