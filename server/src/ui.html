@@ -467,7 +467,7 @@ function renderPkgs(body){
   const list=h('div',{});
   const ins=h('input',{placeholder:'package names, separated by spaces',size:40,id:'pk-in'});
   const bar=h('div',{className:'bar'},
-    one?h('button',{className:'s',onclick:()=>reloadList('pkgs')},man.pkgs?'Reload installed packages':'Load installed packages'):'',
+    one?h('button',{onclick:()=>reloadList('pkgs')},man.pkgs?'Reload installed packages':'Load installed packages'):'',
     h('span',{className:'sp'}),
     h('input',{type:'search',id:'q-pkgs',className:'q',placeholder:'Filter installed packages…',oninput:()=>drawPkgs(list)}));
   const form=h('div',{className:'bar adm',style:'margin-top:14px'},ins,
@@ -495,7 +495,7 @@ function renderSvcs(body){
   const name=h('input',{placeholder:'service name, e.g. nginx',size:24});
   const act=h('select',{},...['start','stop','restart','reload','enable','disable','status'].map(a=>h('option',{value:a},a)));
   const bar=h('div',{className:'bar'},
-    one?h('button',{className:'s',onclick:()=>reloadList('svcs')},man.svcs?'Reload services':'Load services'):'',
+    one?h('button',{onclick:()=>reloadList('svcs')},man.svcs?'Reload services':'Load services'):'',
     h('span',{className:'sp'}),
     h('select',{id:'f-svc-state','aria-label':'Filter by state',onchange:e=>{man.svcState=e.target.value;drawSvcs(list)}}),
     h('select',{id:'f-svc-boot','aria-label':'Filter by boot setting',onchange:e=>{man.svcBoot=e.target.value;drawSvcs(list)}}),
@@ -550,7 +550,7 @@ function renderUsers(body){
       const res=await runOp({op:'user_add',name:f.name.value.trim(),shell:f.shell.value||null,groups,create_home:f.home.checked},ids);
       if(res.every(r=>r.status==='ok')){f.name.value='';if(one&&man.users)await reloadList('users')}})};
   const bar=h('div',{className:'bar'},
-    one?h('button',{className:'s',onclick:()=>reloadList('users')},man.users?'Reload users':'Load users'):'',
+    one?h('button',{onclick:()=>reloadList('users')},man.users?'Reload users':'Load users'):'',
     h('label',{className:'mut',style:'display:flex;gap:4px;align-items:center'},h('input',{type:'checkbox',checked:man.showSystem,onchange:e=>{man.showSystem=e.target.checked;drawUsers(list)}}),'show system accounts'),
     h('span',{className:'sp'}),h('input',{type:'search',id:'q-users',className:'q',placeholder:'Filter users…',oninput:()=>drawUsers(list)}));
   body.replaceChildren(bar,list,f);drawUsers(list);
