@@ -112,11 +112,11 @@ the server supports named accounts with passwords (argon2id) and two roles:
 | Role | Can |
 |---|---|
 | `admin` | everything, including accounts and the audit log |
-| `viewer` | read-only: hosts, dashboard, listings (installed packages/services/users), job history; no changes |
+| `viewer` | read-only: hosts, dashboard, keys, grants, and the listings (packages/services/users) it requests itself; no changes |
 
 Create the first account from the **Accounts** tab after signing in with the admin token (or
 `POST /api/admins`). Sessions last 12 hours and are stored server-side; five wrong passwords lock a
-username for 5 minutes. The **Audit log** records sign-ins and every change (keys, grants, pushes,
+username (from that address) for 5 minutes. The **Audit log** records sign-ins and every change (keys, grants, pushes,
 updates, jobs, host and account changes) with who did it.
 
 ## Host status dot
@@ -239,10 +239,32 @@ Open the server URL, sign in (blank username + the admin token, or a named accou
   is only the bootstrap secret. Rotate it freely — registered agents are unaffected.
 * Keys are strictly validated on server *and* agent: bare `type base64 [comment]` only, so grants can
   never inject `command=` or other `authorized_keys` options.
-* The agent runs as root, so it refuses symlinked `~/.ssh` / `authorized_keys`, writes through an
-  exclusive temp file + atomic rename, and forces `0600` and correct ownership.
-* `allow_users` / `deny_users` in the agent config cap what a compromised server could do (e.g. deny
-  `root`). The server is still a high-value target: protect the admin token and put it behind TLS.
+* The agent runs as root, so every file operation in a user's home goes through directory file
+  descriptors opened with `O_NOFOLLOW`: a symlinked home, `~/.ssh` or `authorized_keys` is refused
+  and cannot be swapped in mid-write. The file is written via an exclusive temp file and an atomic
+  rename, with `0600` and the user's ownership.
+* The agent enforces its own policy whatever the server says: root (uid 0) is refused unless
+  `allow_root = true`; `allow_users` / `deny_users` limit who can be managed; new accounts cannot join
+  `sudo`, `wheel`, `docker`, `adm`, `disk` ... unless `allow_privileged_groups = true`; a plain
+  `http://` `server_url` is refused unless `allow_insecure_http = true`. Packages such as sudo, openssh
+  and systemd cannot be removed (also under other spellings such as `sudo:amd64`, and an `apt` trailing
+  `-` is rejected), and service targets (`reboot.target`...) and sshd's socket cannot be controlled.
+  The server is still a high-value target: protect the admin token and put it behind TLS.
+* Guessing: every 401 from one client address counts; 20 in 5 minutes block that address from the API
+  and enrolment for the rest of the window. Failed logins are also counted per username *and* address
+  (5 -> locked 5 min), only a few password hashes run at once, and bodies are size-limited. Use long
+  random secrets (`openssl rand -hex 24`); the server warns about ones under 32 characters.
+* Hosts: agent routes are authenticated before their request body is read; a host that is currently
+  connected cannot be re-enrolled with the shared enrolment token (remove it in the UI first), and
+  every enrolment is written to the audit log.
+* Web page: served with a nonce-based Content-Security-Policy, `X-Frame-Options: DENY`, `nosniff`,
+  `Referrer-Policy: no-referrer` and `Cache-Control: no-store` (API); the page builds all content as
+  text, never HTML. Behind Apache also send HSTS (see `deploy/apache-pubkey.conf`). The audit log is
+  kept `PKM_AUDIT_RETENTION_DAYS` (default 365) and finished jobs `PKM_JOBS_RETENTION_DAYS` (90).
+* With `PKM_TRUST_PROXY=1` the server trusts the **last** `X-Forwarded-For` entry (the one a single
+  proxy appended), so put exactly one proxy in front and firewall the server's own port.
+* Viewers see the dashboard, hosts, keys and grants, and only the jobs they started themselves.
+* The agent's state file (host token) is created `0600` and its directory `0700`.
 * Transport: with TLS enabled, tokens and keys are encrypted and the agent authenticates the server
   (CA file or fingerprint pin), so a LAN attacker can't impersonate it or sniff the admin token.
 * The management features (packages, services, users, update command) make the server a root-level
@@ -250,9 +272,8 @@ Open the server URL, sign in (blank username + the admin token, or a named accou
   account can change those hosts. Enable them only where you want that, keep admin accounts few,
   prefer `viewer` for read-only needs, and keep the server behind TLS. Each agent decides locally
   what it allows; operations are typed and validated, never shell strings.
-* Known limits: a user racing the agent could swap `~/.ssh` for a symlink between the check and the
-  write (mitigated, not eliminated); users are resolved through `getent`, so they must be resolvable
-  on the host.
+* Known limits: users are resolved through `getent`, so they must be resolvable on the host; the
+  server cannot be made less powerful than the features you enable on the agents (see above).
 
 ## Development
 

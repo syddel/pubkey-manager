@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "pubkey-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "libc",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "pubkey-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "axum",

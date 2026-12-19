@@ -22,10 +22,26 @@ pub fn detect() -> Option<&'static str> {
         .map(|(_, name)| name)
 }
 
+/// Does `name` refer to the protected package `p`? Package managers accept the same package under
+/// several spellings: `sudo:amd64` (apt architecture), `sudo.x86_64` (dnf architecture) and
+/// `sudo-1.9.5` (dnf / zypper version). All of those must hit the protection too.
+fn refers_to(name: &str, p: &str) -> bool {
+    if name == p {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix(p) else { return false };
+    let mut c = rest.chars();
+    match c.next() {
+        Some(':') | Some('.') => true,
+        Some('-') => c.next().map_or(false, |d| d.is_ascii_digit()),
+        _ => false,
+    }
+}
+
 pub fn check_removal(names: &[String], extra_protected: &[String]) -> Result<(), String> {
     for n in names {
         let l = n.to_lowercase();
-        if PROTECTED.contains(&l.as_str()) || extra_protected.iter().any(|p| p.to_lowercase() == l) {
+        if PROTECTED.iter().any(|p| refers_to(&l, p)) || extra_protected.iter().any(|p| refers_to(&l, &p.to_lowercase())) {
             return Err(format!("'{n}' is protected on this host and cannot be removed remotely"));
         }
     }
@@ -144,6 +160,14 @@ mod tests {
         assert!(check_removal(&names(&["OpenSSH-Server"]), &[]).is_err());
         assert!(check_removal(&names(&["sudo"]), &[]).is_err());
         assert!(check_removal(&names(&["mydb"]), &names(&["MyDB"])).is_err());
+        // other spellings of the same package
+        for n in ["sudo:amd64", "sudo.x86_64", "sudo-1.9.5", "openssh-server:arm64", "systemd-255.4"] {
+            assert!(check_removal(&names(&[n]), &[]).is_err(), "{n}");
+        }
+        // different packages that merely start with a protected name
+        for n in ["sudo-rs-docs", "linux-tools-common", "basex", "login-manager-theme"] {
+            assert!(check_removal(&names(&[n]), &[]).is_ok(), "{n}");
+        }
     }
 
     #[test]

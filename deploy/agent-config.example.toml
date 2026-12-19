@@ -21,8 +21,11 @@ enroll_token = "CHANGE-ME-same-as-server-PKM_ENROLL_TOKEN"
 #                                 # NAT/firewall that drops idle connections (e.g. 900). Default: none
 
 # Local safety policy: enforced by the agent, regardless of what the server says.
-# allow_users = ["root", "deploy"]   # if set, ONLY these users can ever be managed
+# allow_users = ["deploy", "alice"]  # if set, ONLY these users can ever be managed
 # deny_users  = ["nobody"]
+# allow_root = false                 # default: the server can NOT install SSH keys for root (uid 0).
+#                                    # Set true (and list "root" in allow_users if you use it) to allow it.
+# allow_insecure_http = false        # default: server_url must be https://. true = permit http:// (testing only)
 
 # Optional: lets the web UI's "Update" / "Update all hosts" buttons run this command on this host,
 # as root, via /bin/sh -c. The command lives ONLY here: the server can trigger it but can never
@@ -46,4 +49,6 @@ enroll_token = "CHANGE-ME-same-as-server-PKM_ENROLL_TOKEN"
 # protected_services = ["postgresql"]   # may never be stopped / restarted / disabled remotely
 # service_allowlist  = []               # if non-empty, ONLY these services can be managed
 # protected_packages = ["postgresql"]   # may never be removed remotely
+# allow_privileged_groups = false      # default: new users cannot join sudo / wheel / docker / adm / disk ... (root by
+#                                       # another name). true lets the server do that on this host.
 # (allow_users / deny_users above also apply to user management)

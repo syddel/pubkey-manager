@@ -7,6 +7,19 @@ use std::{collections::BTreeMap, fs, time::Duration};
 pub struct Policy<'a> {
     pub allow_users: &'a [String],
     pub deny_users: &'a [String],
+    /// Allow creating users that join groups which grant administrative power (see PRIVILEGED_GROUPS).
+    pub allow_privileged_groups: bool,
+}
+
+/// Groups that are (nearly) root: membership of `sudo`/`wheel` is root, `docker`/`lxd` can mount
+/// the host filesystem, `disk` reads raw devices, `shadow` reads password hashes. A new account
+/// may only join them if this host's config.toml says allow_privileged_groups = true.
+pub const PRIVILEGED_GROUPS: &[&str] = &[
+    "root", "sudo", "wheel", "admin", "adm", "docker", "lxd", "libvirt", "disk", "shadow", "staff", "systemd-journal", "sys", "operator", "bin", "daemon",
+];
+
+pub fn privileged_group(g: &str) -> bool {
+    PRIVILEGED_GROUPS.iter().any(|p| p.eq_ignore_ascii_case(g))
 }
 
 impl Policy<'_> {
@@ -108,6 +121,11 @@ pub async fn run(op: &JobOp, pol: &Policy<'_>) -> (bool, String) {
             if find(name).is_some() {
                 return (false, format!("user '{name}' already exists"));
             }
+            if !pol.allow_privileged_groups {
+                if let Some(g) = groups.iter().find(|g| privileged_group(g)) {
+                    return (false, format!("group '{g}' grants administrative power; this agent only allows it when allow_privileged_groups = true in its config.toml"));
+                }
+            }
             let mut args: Vec<String> = vec![if *create_home { "-m" } else { "-M" }.into()];
             if let Some(sh) = shell {
                 let listed = fs::read_to_string("/etc/shells").unwrap_or_default().lines().any(|l| l.trim() == sh);
@@ -191,6 +209,25 @@ mod tests {
     const GROUP: &str = "root:x:0:\nsudo:x:27:alice\ndocker:x:998:alice,bob\n";
 
     #[test]
+    fn privileged_groups_are_recognised() {
+        for g in ["sudo", "WHEEL", "docker", "root", "adm"] {
+            assert!(privileged_group(g), "{g}");
+        }
+        for g in ["developers", "www-data", "video", "users"] {
+            assert!(!privileged_group(g), "{g}");
+        }
+    }
+
+    #[tokio::test]
+    async fn user_add_refuses_privileged_groups_by_default() {
+        let none: Vec<String> = vec![];
+        let p = Policy { allow_users: &none, deny_users: &none, allow_privileged_groups: false };
+        let op = JobOp::UserAdd { name: "pkmtest-nobody-here".into(), shell: None, groups: vec!["sudo".into()], create_home: true };
+        let (ok, m) = run(&op, &p).await;
+        assert!(!ok && m.contains("administrative power"), "{m}");
+    }
+
+    #[test]
     fn parses_state() {
         let v = parse_accounts(PASSWD, SHADOW, GROUP, 20000);
         let names: Vec<&str> = v.iter().map(|a| a.name.as_str()).collect();
@@ -212,10 +249,10 @@ mod tests {
     #[test]
     fn policy() {
         let deny = vec!["alice".to_string()];
-        let p = Policy { allow_users: &[], deny_users: &deny };
+        let p = Policy { allow_users: &[], deny_users: &deny, allow_privileged_groups: false };
         assert!(!p.permitted("alice") && p.permitted("bob"));
         let allow = vec!["bob".to_string()];
-        let p = Policy { allow_users: &allow, deny_users: &[] };
+        let p = Policy { allow_users: &allow, deny_users: &[], allow_privileged_groups: false };
         assert!(p.permitted("bob") && !p.permitted("carl"));
     }
 }

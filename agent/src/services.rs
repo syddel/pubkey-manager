@@ -22,13 +22,24 @@ fn base(n: &str) -> &str {
     n.strip_suffix(".service").unwrap_or(n)
 }
 
+/// Like `base`, but a socket counts as the service it activates (`ssh.socket` is sshd).
+fn protected_base(n: &str) -> &str {
+    n.strip_suffix(".service").or_else(|| n.strip_suffix(".socket")).unwrap_or(n)
+}
+
 pub fn check(name: &str, action: ServiceActionKind, extra_protected: &[String], allowlist: &[String]) -> Result<(), String> {
     let b = base(name);
+    // Targets are system states (poweroff.target, reboot.target, rescue.target...): starting one
+    // would shut the host down or strand it. Reading their status is fine.
+    if name.ends_with(".target") && action != ServiceActionKind::Status {
+        return Err(format!("'{name}' is a target; targets (reboot, poweroff, rescue...) cannot be controlled remotely"));
+    }
     if !allowlist.is_empty() && !allowlist.iter().any(|a| base(a) == b) {
         return Err(format!("'{name}' is not in this agent's service_allowlist"));
     }
     let risky = matches!(action, ServiceActionKind::Stop | ServiceActionKind::Restart | ServiceActionKind::Disable);
-    let protected = PROTECTED.iter().any(|p| p.eq_ignore_ascii_case(b)) || extra_protected.iter().any(|p| base(p).eq_ignore_ascii_case(b));
+    let pb = protected_base(name);
+    let protected = PROTECTED.iter().any(|p| p.eq_ignore_ascii_case(pb)) || extra_protected.iter().any(|p| protected_base(p).eq_ignore_ascii_case(pb));
     if risky && protected {
         return Err(format!("'{name}' is protected on this host: it cannot be stopped, restarted or disabled remotely"));
     }
@@ -112,6 +123,16 @@ mod tests {
         assert!(check("sshd.service", ServiceActionKind::Status, &none, &none).is_ok());
         assert!(check("pubkey-agent.service", ServiceActionKind::Restart, &none, &none).is_err());
         assert!(check("nginx.service", ServiceActionKind::Stop, &none, &none).is_ok());
+        // the socket that activates sshd is as protected as sshd itself
+        assert!(check("ssh.socket", ServiceActionKind::Stop, &none, &none).is_err());
+        assert!(check("sshd.socket", ServiceActionKind::Disable, &none, &none).is_err());
+        assert!(check("nginx.socket", ServiceActionKind::Stop, &none, &none).is_ok());
+        // targets are never controllable (reboot.target would reboot the machine)
+        for t in ["reboot.target", "poweroff.target", "halt.target", "rescue.target", "multi-user.target"] {
+            assert!(check(t, ServiceActionKind::Start, &none, &none).is_err(), "{t}");
+            assert!(check(t, ServiceActionKind::Restart, &none, &none).is_err(), "{t}");
+        }
+        assert!(check("multi-user.target", ServiceActionKind::Status, &none, &none).is_ok());
         assert!(check("db.service", ServiceActionKind::Stop, &["db".to_string()], &none).is_err());
         assert!(check("nginx.service", ServiceActionKind::Start, &none, &["cron".to_string()]).is_err());
         assert!(check("cron.service", ServiceActionKind::Start, &none, &["cron".to_string()]).is_ok());

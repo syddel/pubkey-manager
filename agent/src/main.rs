@@ -22,7 +22,6 @@ use std::{
     collections::BTreeSet,
     net::SocketAddr,
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -88,6 +87,16 @@ struct Config {
     /// Let the web UI list, add, remove, disable and enable local user accounts.
     #[serde(default)]
     allow_user_management: bool,
+    /// Let the server create user accounts that join groups giving administrative power (sudo,
+    /// wheel, docker, adm, disk, ...). Off by default: those groups are root by another name.
+    #[serde(default)]
+    allow_privileged_groups: bool,
+    /// Let the server install SSH keys for root (uid 0). Off by default.
+    #[serde(default)]
+    allow_root: bool,
+    /// Permit a plain http:// server_url (testing only: tokens and keys then travel unencrypted).
+    #[serde(default)]
+    allow_insecure_http: bool,
     /// Extra services that may never be stopped, restarted or disabled remotely (sshd, networking,
     /// the agent itself and similar are always protected).
     #[serde(default)]
@@ -163,6 +172,7 @@ fn build_policy(cfg: &Config) -> jobs::Policy {
         users: cfg.allow_user_management,
         allow_users: cfg.allow_users.clone(),
         deny_users: cfg.deny_users.clone(),
+        allow_privileged_groups: cfg.allow_privileged_groups,
         protected_services: cfg.protected_services.clone(),
         service_allowlist: cfg.service_allowlist.clone(),
         protected_packages: cfg.protected_packages.clone(),
@@ -208,8 +218,15 @@ impl State {
                 fs::create_dir_all(dir)?;
             }
             let tmp = p.with_extension("tmp");
-            fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap())?;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+            let _ = fs::remove_file(&tmp);
+            // Created 0600 from the start: it holds this host's token, so there must be no moment
+            // when other users could read it.
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+                f.write_all(&serde_json::to_vec_pretty(self).unwrap())?;
+            }
             fs::rename(&tmp, p)
         })();
         if let Err(e) = r {
@@ -319,6 +336,9 @@ fn apply_all(cfg: &Config, state: &mut State, desired: &DesiredState) -> Vec<Use
                 validate_public_key(k).map_err(|e| format!("server sent an invalid key: {e}"))?;
             }
             let info = authkeys::lookup_user(&user)?;
+            if info.uid == 0 && !cfg.allow_root {
+                return Err("uid 0 (root) is refused unless this agent's config.toml sets allow_root = true".into());
+            }
             authkeys::apply_user(&info, &keys)
         })();
         match &outcome {
@@ -642,9 +662,13 @@ async fn main() {
         std::process::exit(2)
     });
     if cfg.server_url.starts_with("http://") {
-        log!("WARNING: server_url is plain http:// - keys and tokens are NOT encrypted; use https:// (see README)");
+        if !cfg.allow_insecure_http {
+            eprintln!("error: server_url is plain http://, so the enrolment token, host token and keys would travel unencrypted. Use https:// (see README), or set allow_insecure_http = true for testing.");
+            std::process::exit(2);
+        }
+        log!("WARNING: server_url is plain http:// - keys and tokens are NOT encrypted");
     } else if !cfg.server_url.starts_with("https://") {
-        eprintln!("error: server_url must start with https:// (or http:// for testing)");
+        eprintln!("error: server_url must start with https://");
         std::process::exit(2);
     }
     cfg.tls = Some(Arc::new(tls.clone()));

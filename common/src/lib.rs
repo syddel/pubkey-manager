@@ -250,9 +250,12 @@ pub struct JobResult {
 
 pub fn validate_package_name(n: &str) -> Result<(), String> {
     let b = n.as_bytes();
+    // A trailing '-' is refused because `apt-get install foo-` means "REMOVE foo", which would turn
+    // an install into a removal that skips the protected-package check.
     let ok = !b.is_empty()
         && b.len() <= 100
         && b[0].is_ascii_alphanumeric()
+        && !n.ends_with('-')
         && b.iter().all(|c| c.is_ascii_alphanumeric() || b"+._:@-".contains(c));
     if ok { Ok(()) } else { Err(format!("invalid package name '{n}'")) }
 }
@@ -411,6 +414,15 @@ mod tests {
         assert!(ok(JobOp::UserAdd { name: "bob".into(), shell: Some("/bin/bash".into()), groups: vec!["wheel".into()], create_home: true }));
         assert!(!ok(JobOp::UserAdd { name: "bob".into(), shell: Some("/bin/bash -c x".into()), groups: vec![], create_home: true }));
         assert!(!ok(JobOp::UserAdd { name: "Bob".into(), shell: None, groups: vec![], create_home: true }));
+    }
+
+    #[test]
+    fn package_names_cannot_smuggle_apt_remove_syntax() {
+        assert!(validate_package_name("sudo-").is_err());
+        assert!(validate_package_name("g++").is_ok());
+        assert!(validate_package_name("libstdc++-12-dev").is_ok());
+        assert!(validate_package_name("libc6:i386").is_ok());
+        assert!(validate_package_name("-y").is_err());
     }
 
     #[test]

@@ -20,6 +20,8 @@
 //!   pubkey-server gen-cert --san <dns-or-ip> [--san ...] [--out DIR]
 
 use axum::{
+    extract::{DefaultBodyLimit, Request},
+    middleware::{self, Next},
     response::sse::{Event as SseEvent, KeepAlive, Sse},
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -49,6 +51,17 @@ use tokio::sync::mpsc;
 mod auth;
 mod jobs;
 mod metrics;
+
+/// Lock a mutex even if another thread panicked while holding it: one bug must not turn into
+/// every later request failing until the server is restarted.
+trait LockExt<T> {
+    fn lk(&self) -> std::sync::MutexGuard<'_, T>;
+}
+impl<T> LockExt<T> for Mutex<T> {
+    fn lk(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 type ApiErr = (StatusCode, String);
 type ApiResult<T> = Result<Json<T>, ApiErr>;
@@ -98,6 +111,14 @@ enum EventKind {
 
 /// A connected agent that has sent nothing for this long (3 missed metrics samples plus grace)
 /// is treated as gone: its connection is dropped and its dot turns grey.
+fn env_days(k: &str, default: i64) -> i64 {
+    std::env::var(k).ok().and_then(|v| v.parse().ok()).filter(|d: &i64| *d > 0).unwrap_or(default)
+}
+
+/// Failed (401) requests from one address allowed per window before it is blocked for the rest of it.
+const IP_MAX_FAILS: u32 = 20;
+const IP_WINDOW_MS: i64 = 5 * 60 * 1000;
+
 fn silence_limit_ms(metrics_ms: i64) -> i64 {
     (3 * metrics_ms + 10_000).max(30_000)
 }
@@ -118,6 +139,12 @@ struct App {
     /// Last time anything arrived from each connected agent (ms).
     activity: Mutex<HashMap<i64, i64>>,
     last_metrics_event: Mutex<i64>,
+    /// 401s per client address: (count, window start ms). Slows token / password guessing.
+    ip_fail: Mutex<HashMap<String, (u32, i64)>>,
+    /// Password hashing is expensive; never run more than a few at once.
+    hash_sem: tokio::sync::Semaphore,
+    audit_retention_days: i64,
+    jobs_retention_days: i64,
 }
 type St = State<Arc<App>>;
 
@@ -205,7 +232,7 @@ CREATE TABLE IF NOT EXISTS grants (
 impl App {
     fn host_for_token(&self, h: &HeaderMap) -> Result<i64, ApiErr> {
         let t = bearer(h).ok_or_else(unauthorized)?;
-        let db = self.db.lock().unwrap();
+        let db = self.db.lk();
         db.query_row("SELECT id FROM hosts WHERE token_hash = ?", [sha256_hex(t)], |r| r.get(0))
             .optional()
             .map_err(ise)?
@@ -217,13 +244,13 @@ impl App {
     /// the agent answered.
     fn notify(&self, hosts: Option<&[i64]>) -> Vec<i64> {
         let sent: Vec<i64> = {
-            let hub = self.hub.lock().unwrap();
+            let hub = self.hub.lk();
             hub.iter()
                 .filter(|(id, c)| hosts.map_or(true, |h| h.contains(id)) && c.tx.send(ServerMessage::Update).is_ok())
                 .map(|(id, _)| *id)
                 .collect()
         };
-        let db = self.db.lock().unwrap();
+        let db = self.db.lk();
         for id in &sent {
             let _ = db.execute(
                 "UPDATE hosts SET push_ms=?, update_state = CASE WHEN update_state='running' THEN update_state ELSE NULL END WHERE id=?",
@@ -240,8 +267,8 @@ impl App {
     /// Tell connected, update-capable agents to run their local update command. Returns
     /// (ids started, hostnames skipped). Hosts already updating are left alone.
     fn start_updates(&self, hosts: Option<&[i64]>) -> (Vec<i64>, Vec<String>) {
-        let db = self.db.lock().unwrap();
-        let hub = self.hub.lock().unwrap();
+        let db = self.db.lk();
+        let hub = self.hub.lk();
         let (mut started, mut skipped) = (vec![], vec![]);
         let mut st = db.prepare("SELECT id, hostname, can_update, update_state FROM hosts ORDER BY id").unwrap();
         let rows: Vec<(i64, String, bool, Option<String>)> = st
@@ -270,6 +297,32 @@ impl App {
         (started, skipped)
     }
 
+    fn ip_blocked(&self, ip: &str) -> bool {
+        let f = self.ip_fail.lk();
+        f.get(ip).map_or(false, |(n, start)| *n >= IP_MAX_FAILS && now_ms() - start < IP_WINDOW_MS)
+    }
+    fn ip_failed(&self, ip: &str) {
+        let now = now_ms();
+        let mut f = self.ip_fail.lk();
+        if f.len() > 10_000 {
+            f.retain(|_, (_, start)| now - *start < IP_WINDOW_MS);
+            if f.len() > 10_000 {
+                f.clear();
+            }
+        }
+        let e = f.entry(ip.to_string()).or_insert((0, now));
+        if now - e.1 >= IP_WINDOW_MS {
+            *e = (0, now);
+        }
+        e.0 += 1;
+    }
+    /// Forget expired failure records (called hourly).
+    fn prune_security_state(&self) {
+        let now = now_ms();
+        self.ip_fail.lk().retain(|_, (_, start)| now - *start < IP_WINDOW_MS);
+        self.login_fail.lk().retain(|_, (_, last)| now - *last < auth::LOCKOUT_MS);
+    }
+
     fn changed(&self) {
         let _ = self.events.send(EventKind::Hosts);
     }
@@ -278,7 +331,7 @@ impl App {
     }
     /// At most one metrics event per second, however many agents report.
     fn metrics_changed(&self) {
-        let mut last = self.last_metrics_event.lock().unwrap();
+        let mut last = self.last_metrics_event.lk();
         if now_ms() - *last >= 1000 {
             *last = now_ms();
             let _ = self.events.send(EventKind::Metrics);
@@ -291,17 +344,16 @@ impl App {
     fn drop_silent_agents(&self) {
         let now = now_ms();
         let gone: Vec<i64> = {
-            let act = self.activity.lock().unwrap();
+            let act = self.activity.lk();
             self.hub
-                .lock()
-                .unwrap()
+                .lk()
                 .iter()
                 .filter(|(id, c)| c.metrics_ms > 0 && now - act.get(id).copied().unwrap_or(now) > silence_limit_ms(c.metrics_ms))
                 .map(|(id, _)| *id)
                 .collect()
         };
         if !gone.is_empty() {
-            let mut hub = self.hub.lock().unwrap();
+            let mut hub = self.hub.lk();
             for id in &gone {
                 hub.remove(id); // dropping the sender closes the socket task
                 println!("host {id} went silent; marked offline");
@@ -312,7 +364,7 @@ impl App {
     }
 
     fn is_online(&self, id: i64) -> bool {
-        self.hub.lock().unwrap().contains_key(&id)
+        self.hub.lk().contains_key(&id)
     }
 }
 
@@ -343,15 +395,22 @@ fn desired_for(db: &Connection, host_id: i64) -> rusqlite::Result<DesiredState> 
     Ok(DesiredState::new(users))
 }
 
+/// The client's address. Behind one trusted reverse proxy (PKM_TRUST_PROXY=1) it is the LAST entry
+/// of X-Forwarded-For: that is the one the proxy itself appended. Earlier entries are whatever the
+/// client claimed, so they must never be trusted.
 fn client_ip(app: &App, h: &HeaderMap, peer: SocketAddr) -> String {
     if app.trust_proxy {
-        if let Some(v) = h.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(first) = v.split(',').next() {
-                return first.trim().to_string();
-            }
+        if let Some(ip) = h.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(last_forwarded) {
+            return ip;
         }
     }
     peer.ip().to_string()
+}
+
+/// The last, valid IP address in an X-Forwarded-For value.
+fn last_forwarded(v: &str) -> Option<String> {
+    let ip = v.rsplit(',').next()?.trim();
+    (ip.len() <= 64 && ip.parse::<std::net::IpAddr>().is_ok()).then(|| ip.to_string())
 }
 
 // ------------------------------------------------------------ agent API
@@ -368,7 +427,7 @@ async fn register(
     let ips = req.ips.iter().take(16).cloned().collect::<Vec<_>>().join(",");
     let remote = client_ip(&app, &headers, peer);
     let caps_json = serde_json::to_string(&req.caps).map_err(ise)?;
-    let db = app.db.lock().unwrap();
+    let db = app.db.lk();
 
     // Existing host presenting its own token: just refresh details.
     if let Some(t) = bearer(&headers) {
@@ -397,6 +456,15 @@ async fn register(
         Some(t) if sha256_hex(t) == app.enroll_hash => {}
         _ => return Err(unauthorized()),
     }
+    // Anyone holding the shared enrolment secret could otherwise replace the token of a host that
+    // is up and running. A host that is connected right now cannot be re-enrolled; to re-image
+    // one, remove it in the web UI first (or wait until it is offline).
+    let existing: Option<i64> = db.query_row("SELECT id FROM hosts WHERE machine_id = ?", [&req.machine_id], |r| r.get(0)).optional().map_err(ise)?;
+    if let Some(eid) = existing {
+        if app.is_online(eid) {
+            return Err((StatusCode::CONFLICT, "this machine is already enrolled and connected; remove it in the web UI before re-enrolling it".into()));
+        }
+    }
     let token = random_token();
     db.execute(
         "INSERT INTO hosts(machine_id,hostname,ips,remote_ip,agent_version,token_hash,registered_at,last_seen,can_update,caps)
@@ -412,20 +480,21 @@ async fn register(
         .map_err(ise)?;
     drop(db);
     app.changed();
+    app.audit_raw("agent", if existing.is_some() { "host.re-enroll" } else { "host.enroll" }, &req.hostname, &format!("host #{id}"), &remote);
     println!("registered host {id} ({}) from {remote}", req.hostname);
     Ok(Json(RegisterResponse { host_id: id, token: Some(token) }))
 }
 
 async fn agent_desired(State(app): St, headers: HeaderMap) -> ApiResult<DesiredState> {
     let id = app.host_for_token(&headers)?;
-    let db = app.db.lock().unwrap();
+    let db = app.db.lk();
     db.execute("UPDATE hosts SET last_seen=? WHERE id=?", params![now(), id]).map_err(ise)?;
     Ok(Json(desired_for(&db, id).map_err(ise)?))
 }
 
 async fn agent_report(State(app): St, headers: HeaderMap, Json(rep): Json<SyncReport>) -> ApiResult<Value> {
     let id = app.host_for_token(&headers)?;
-    let db = app.db.lock().unwrap();
+    let db = app.db.lk();
     db.execute(
         "UPDATE hosts SET report_revision=?, report_at=?, report_ms=?, report_json=?, last_seen=? WHERE id=?",
         params![rep.revision, now(), now_ms(), serde_json::to_string(&rep.results).map_err(ise)?, now(), id],
@@ -439,7 +508,7 @@ async fn agent_report(State(app): St, headers: HeaderMap, Json(rep): Json<SyncRe
 async fn agent_update_result(State(app): St, headers: HeaderMap, Json(r): Json<UpdateResult>) -> ApiResult<Value> {
     let id = app.host_for_token(&headers)?;
     let detail: String = r.detail.chars().take(500).collect();
-    let db = app.db.lock().unwrap();
+    let db = app.db.lk();
     db.execute(
         "UPDATE hosts SET update_state=?, update_detail=?, last_seen=? WHERE id=?",
         params![if r.ok { "ok" } else { "failed" }, detail, now(), id],
@@ -459,7 +528,7 @@ async fn agent_ws(
 ) -> Result<Response, ApiErr> {
     let id = app.host_for_token(&headers)?;
     let ip = client_ip(&app, &headers, peer);
-    Ok(ws.on_upgrade(move |sock| agent_socket(app, id, sock, ip)))
+    Ok(ws.max_message_size(256 * 1024).max_frame_size(256 * 1024).on_upgrade(move |sock| agent_socket(app, id, sock, ip)))
 }
 
 async fn agent_socket(app: Arc<App>, host_id: i64, sock: WebSocket, remote_ip: String) {
@@ -467,14 +536,14 @@ async fn agent_socket(app: Arc<App>, host_id: i64, sock: WebSocket, remote_ip: S
     let (tx, mut rx) = mpsc::unbounded_channel();
     // How often this agent reports (from the capabilities it registered with); 0 = never.
     let metrics_ms = {
-        let db = app.db.lock().unwrap();
+        let db = app.db.lk();
         let caps: Option<String> = db.query_row("SELECT caps FROM hosts WHERE id=?", [host_id], |r| r.get(0)).ok();
         let _ = db.execute("UPDATE hosts SET remote_ip=?, last_seen=? WHERE id=?", params![remote_ip, now_ms(), host_id]);
         caps.and_then(|c| serde_json::from_str::<Capabilities>(&c).ok()).map_or(0, |c| c.metrics_secs as i64 * 1000)
     };
-    app.activity.lock().unwrap().insert(host_id, now_ms());
+    app.activity.lk().insert(host_id, now_ms());
     // A newer connection replaces (and thereby closes) an older one.
-    app.hub.lock().unwrap().insert(host_id, Conn { id: conn_id, tx, metrics_ms });
+    app.hub.lk().insert(host_id, Conn { id: conn_id, tx, metrics_ms });
     println!("host {host_id} connected");
     app.changed();
 
@@ -491,7 +560,7 @@ async fn agent_socket(app: Arc<App>, host_id: i64, sock: WebSocket, remote_ip: S
             incoming = stream.next() => match incoming {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 Some(Ok(Message::Text(t))) => {
-                    app.activity.lock().unwrap().insert(host_id, now_ms());
+                    app.activity.lk().insert(host_id, now_ms());
                     match serde_json::from_str::<ClientMessage>(&t) {
                         Ok(ClientMessage::Metrics(m)) => {
                             app.store_metrics(host_id, &m);
@@ -500,7 +569,7 @@ async fn agent_socket(app: Arc<App>, host_id: i64, sock: WebSocket, remote_ip: S
                         Ok(ClientMessage::Hello(h)) => {
                             if h.hostname.len() <= 255 && h.agent_version.len() <= 64 {
                                 let ips = h.ips.iter().take(16).filter(|i| i.len() <= 64).cloned().collect::<Vec<_>>().join(",");
-                                let db = app.db.lock().unwrap();
+                                let db = app.db.lk();
                                 let _ = db.execute(
                                     "UPDATE hosts SET hostname=?, ips=?, agent_version=?, last_seen=? WHERE id=?",
                                     params![h.hostname, ips, h.agent_version, now_ms(), host_id],
@@ -513,13 +582,13 @@ async fn agent_socket(app: Arc<App>, host_id: i64, sock: WebSocket, remote_ip: S
                     }
                 }
                 Some(Ok(_)) => {
-                    app.activity.lock().unwrap().insert(host_id, now_ms()); // pongs count too
+                    app.activity.lk().insert(host_id, now_ms()); // pongs count too
                 }
             },
         }
     }
     let was_current = {
-        let mut hub = app.hub.lock().unwrap();
+        let mut hub = app.hub.lk();
         let cur = hub.get(&host_id).map_or(false, |c| c.id == conn_id);
         if cur {
             hub.remove(&host_id);
@@ -527,7 +596,7 @@ async fn agent_socket(app: Arc<App>, host_id: i64, sock: WebSocket, remote_ip: S
         cur
     };
     if was_current {
-        app.activity.lock().unwrap().remove(&host_id);
+        app.activity.lk().remove(&host_id);
         app.changed();
     }
     println!("host {host_id} disconnected");
@@ -641,7 +710,7 @@ fn push_status(
 
 async fn list_hosts(State(app): St, h: HeaderMap) -> ApiResult<Vec<HostView>> {
     app.can_view(&h)?;
-    let db = app.db.lock().unwrap();
+    let db = app.db.lk();
     let mut st = db
         .prepare(
             "SELECT id,hostname,ips,remote_ip,agent_version,registered_at,last_seen,
@@ -694,14 +763,14 @@ async fn list_hosts(State(app): St, h: HeaderMap) -> ApiResult<Vec<HostView>> {
 async fn delete_host(State(app): St, h: HeaderMap, Path(id): Path<i64>) -> ApiResult<Value> {
     let who = app.is_admin(&h)?;
     {
-        let db = app.db.lock().unwrap();
+        let db = app.db.lk();
         db.execute("DELETE FROM grants WHERE host_id = ?", [id]).map_err(ise)?;
         db.execute("DELETE FROM jobs WHERE host_id = ?", [id]).map_err(ise)?;
         db.execute("DELETE FROM metrics WHERE host_id = ?", [id]).map_err(ise)?;
         db.execute("DELETE FROM hosts WHERE id = ?", [id]).map_err(ise)?;
     }
     app.audit(&who, "host.remove", &format!("#{id}"), "");
-    app.hub.lock().unwrap().remove(&id); // drops the sender, closing the socket
+    app.hub.lk().remove(&id); // drops the sender, closing the socket
     app.data_changed();
     Ok(Json(json!({"ok": true})))
 }
@@ -712,21 +781,21 @@ async fn delete_host(State(app): St, h: HeaderMap, Path(id): Path<i64>) -> ApiRe
 async fn delete_all_hosts(State(app): St, h: HeaderMap) -> ApiResult<Value> {
     let who = app.is_admin(&h)?;
     let removed = {
-        let db = app.db.lock().unwrap();
+        let db = app.db.lk();
         db.execute("DELETE FROM grants WHERE host_id != 0", []).map_err(ise)?;
         db.execute("DELETE FROM jobs", []).map_err(ise)?;
         db.execute("DELETE FROM metrics", []).map_err(ise)?;
         db.execute("DELETE FROM hosts", []).map_err(ise)?
     };
     app.audit(&who, "host.remove_all", "", &format!("{removed} host(s)"));
-    app.hub.lock().unwrap().clear();
+    app.hub.lk().clear();
     app.data_changed();
     Ok(Json(json!({"removed": removed})))
 }
 
 async fn host_desired(State(app): St, h: HeaderMap, Path(id): Path<i64>) -> ApiResult<DesiredState> {
     app.can_view(&h)?;
-    let db = app.db.lock().unwrap();
+    let db = app.db.lk();
     Ok(Json(desired_for(&db, id).map_err(ise)?))
 }
 
@@ -740,7 +809,7 @@ struct KeyView {
 
 async fn list_keys(State(app): St, h: HeaderMap) -> ApiResult<Vec<KeyView>> {
     app.can_view(&h)?;
-    let db = app.db.lock().unwrap();
+    let db = app.db.lk();
     let mut st = db.prepare("SELECT id,name,public_key,created_at FROM keys ORDER BY name, id").map_err(ise)?;
     let v = st
         .query_map([], |r| Ok(KeyView { id: r.get(0)?, name: r.get(1)?, public_key: r.get(2)?, created_at: r.get(3)? }))
@@ -763,7 +832,7 @@ async fn add_key(State(app): St, h: HeaderMap, Json(k): Json<NewKey>) -> ApiResu
     if name.is_empty() || name.len() > 100 {
         return Err(bad("name must be 1-100 characters"));
     }
-    let db = app.db.lock().unwrap();
+    let db = app.db.lk();
     match db.execute(
         "INSERT INTO keys(name, public_key, created_at) VALUES(?,?,?)",
         params![name, key, now()],
@@ -802,7 +871,7 @@ async fn edit_key(State(app): St, h: HeaderMap, Path(id): Path<i64>, Json(k): Js
             return Err(bad("name must be 1-100 characters"));
         }
     }
-    let db = app.db.lock().unwrap();
+    let db = app.db.lk();
     let (name, key): (String, String) = db
         .query_row("SELECT name, public_key FROM keys WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
@@ -826,7 +895,7 @@ async fn edit_key(State(app): St, h: HeaderMap, Path(id): Path<i64>, Json(k): Js
 
 async fn delete_key(State(app): St, h: HeaderMap, Path(id): Path<i64>) -> ApiResult<Value> {
     let who = app.is_admin(&h)?;
-    app.db.lock().unwrap().execute("DELETE FROM keys WHERE id = ?", [id]).map_err(ise)?;
+    app.db.lk().execute("DELETE FROM keys WHERE id = ?", [id]).map_err(ise)?;
     app.audit(&who, "key.delete", &format!("#{id}"), "");
     app.data_changed();
     Ok(Json(json!({"ok": true})))
@@ -844,7 +913,7 @@ struct GrantView {
 
 async fn list_grants(State(app): St, h: HeaderMap) -> ApiResult<Vec<GrantView>> {
     app.can_view(&h)?;
-    let db = app.db.lock().unwrap();
+    let db = app.db.lk();
     let mut st = db
         .prepare("SELECT g.id,g.key_id,k.name,g.unix_user,g.host_id FROM grants g JOIN keys k ON k.id=g.key_id ORDER BY g.host_id, g.unix_user, k.name")
         .map_err(ise)?;
@@ -872,7 +941,7 @@ async fn add_grant(State(app): St, h: HeaderMap, Json(g): Json<NewGrant>) -> Api
     validate_unix_user(&g.unix_user).map_err(bad)?;
     let host_id = g.host_id.unwrap_or(0);
     {
-        let db = app.db.lock().unwrap();
+        let db = app.db.lk();
         let key_ok: bool = db.query_row("SELECT COUNT(*) FROM keys WHERE id=?", [g.key_id], |r| r.get::<_, i64>(0)).map_err(ise)? > 0;
         if !key_ok {
             return Err(bad("unknown key_id"));
@@ -896,7 +965,7 @@ async fn add_grant(State(app): St, h: HeaderMap, Json(g): Json<NewGrant>) -> Api
 
 async fn delete_grant(State(app): St, h: HeaderMap, Path(id): Path<i64>) -> ApiResult<Value> {
     let who = app.is_admin(&h)?;
-    app.db.lock().unwrap().execute("DELETE FROM grants WHERE id=?", [id]).map_err(ise)?;
+    app.db.lk().execute("DELETE FROM grants WHERE id=?", [id]).map_err(ise)?;
     app.audit(&who, "grant.revoke", &format!("#{id}"), "");
     app.data_changed();
     Ok(Json(json!({"ok": true})))
@@ -938,21 +1007,76 @@ async fn favicon_png() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, ICON_CACHE)], include_bytes!("favicon.png").as_slice())
 }
 
-async fn index() -> impl IntoResponse {
-    Html(include_str!("ui.html"))
+/// The page, with a fresh nonce on its one inline script and style block. The CSP below allows
+/// only those, so injected script could not run, and forbids framing (clickjacking).
+async fn index() -> Response {
+    let nonce = random_token()[..32].to_string();
+    let page = include_str!("ui.html")
+        .replacen("<script>", &format!("<script nonce=\"{nonce}\">"), 1)
+        .replacen("<style>", &format!("<style nonce=\"{nonce}\">"), 1);
+    let csp = format!(
+        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; style-src-attr 'unsafe-inline'; \
+         img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    );
+    ([(header::CONTENT_SECURITY_POLICY, csp)], Html(page)).into_response()
+}
+
+/// Runs for every request: slows down password / token guessing per client address, and adds
+/// security headers to every response.
+async fn guard(State(app): St, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let counted = path.starts_with("/api/") || path == "/agent/v1/register";
+    let ip = client_ip(&app, req.headers(), peer);
+    let mut resp = if counted && app.ip_blocked(&ip) {
+        (StatusCode::TOO_MANY_REQUESTS, "too many failed attempts from this address; try again in a few minutes").into_response()
+    } else {
+        let r = next.run(req).await;
+        if counted && r.status() == StatusCode::UNAUTHORIZED {
+            app.ip_failed(&ip);
+        }
+        r
+    };
+    let h = resp.headers_mut();
+    let mut set = |k: header::HeaderName, v: &'static str| {
+        if !h.contains_key(&k) {
+            h.insert(k, header::HeaderValue::from_static(v));
+        }
+    };
+    set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(header::X_FRAME_OPTIONS, "DENY");
+    set(header::REFERRER_POLICY, "no-referrer");
+    set(header::CONTENT_SECURITY_POLICY, "default-src 'none'; frame-ancestors 'none'");
+    if path.starts_with("/api/") || path.starts_with("/agent/") || path == "/" {
+        set(header::CACHE_CONTROL, "no-store");
+    }
+    resp
+}
+
+/// Agent routes that carry a body: check the host token BEFORE the body is read, so an
+/// unauthenticated caller cannot make the server buffer megabytes per request.
+async fn agent_auth(State(app): St, req: Request, next: Next) -> Response {
+    match app.host_for_token(req.headers()) {
+        Ok(_) => next.run(req).await,
+        Err(e) => e.into_response(),
+    }
 }
 
 fn build(app: Arc<App>) -> Router {
+    // Everything an enrolled agent calls: authenticated before the request body is read.
+    let agent = Router::new()
+        .route("/agent/v1/desired", get(agent_desired))
+        .route("/agent/v1/report", post(agent_report))
+        .route("/agent/v1/update-result", post(agent_update_result))
+        .route("/agent/v1/ws", get(agent_ws))
+        .route("/agent/v1/job-result", post(jobs::agent_job_result).layer(DefaultBodyLimit::max(8 * 1024 * 1024)))
+        .route_layer(middleware::from_fn_with_state(app.clone(), agent_auth));
     Router::new()
         .route("/", get(index))
         .route("/favicon.svg", get(favicon_svg))
         .route("/favicon.png", get(favicon_png))
         .route("/favicon.ico", get(favicon_png))
-        .route("/agent/v1/register", post(register))
-        .route("/agent/v1/desired", get(agent_desired))
-        .route("/agent/v1/report", post(agent_report))
-        .route("/agent/v1/update-result", post(agent_update_result))
-        .route("/agent/v1/ws", get(agent_ws))
+        .route("/agent/v1/register", post(register).layer(DefaultBodyLimit::max(64 * 1024)))
+        .merge(agent)
         .route("/api/events", get(events))
         .route("/api/hosts", get(list_hosts).delete(delete_all_hosts))
         .route("/api/hosts/{id}", delete(delete_host))
@@ -962,7 +1086,7 @@ fn build(app: Arc<App>) -> Router {
         .route("/api/grants", get(list_grants).post(add_grant))
         .route("/api/grants/{id}", delete(delete_grant))
         .route("/api/push", post(push))
-        .route("/api/login", post(auth::login))
+        .route("/api/login", post(auth::login).layer(DefaultBodyLimit::max(8 * 1024)))
         .route("/api/logout", post(auth::logout))
         .route("/api/me", get(auth::me))
         .route("/api/me/password", post(auth::change_own_password))
@@ -973,8 +1097,9 @@ fn build(app: Arc<App>) -> Router {
         .route("/api/jobs/{id}", get(jobs::get_job))
         .route("/api/metrics/latest", get(metrics::latest))
         .route("/api/hosts/{id}/metrics", get(metrics::history))
-        .route("/agent/v1/job-result", post(jobs::agent_job_result).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)))
         .route("/api/update", post(run_update))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
 }
 
@@ -1049,6 +1174,14 @@ async fn main() {
     };
     let admin = need("PKM_ADMIN_TOKEN");
     let enroll = need("PKM_ENROLL_TOKEN");
+    for (name, v) in [("PKM_ADMIN_TOKEN", &admin), ("PKM_ENROLL_TOKEN", &enroll)] {
+        if v.len() < 32 {
+            eprintln!("WARNING: {name} is only {} characters; use at least 32 random ones, e.g. `openssl rand -hex 24`", v.len());
+        }
+    }
+    if admin == enroll {
+        eprintln!("WARNING: PKM_ADMIN_TOKEN and PKM_ENROLL_TOKEN are identical; every enrolled host could then act as an admin. Use two different secrets.");
+    }
     let listen = std::env::var("PKM_LISTEN").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let db_path = std::env::var("PKM_DB").unwrap_or_else(|_| "pubkey.db".into());
 
@@ -1084,6 +1217,10 @@ async fn main() {
         events: tokio::sync::broadcast::channel(64).0,
         activity: Mutex::new(HashMap::new()),
         last_metrics_event: Mutex::new(0),
+        ip_fail: Mutex::new(HashMap::new()),
+        hash_sem: tokio::sync::Semaphore::new(4),
+        audit_retention_days: env_days("PKM_AUDIT_RETENTION_DAYS", 365),
+        jobs_retention_days: env_days("PKM_JOBS_RETENTION_DAYS", 90),
         metrics_retention_days: std::env::var("PKM_METRICS_RETENTION_DAYS").ok().and_then(|v| v.parse().ok()).filter(|d: &i64| *d > 0).unwrap_or(30),
     });
     {
@@ -1141,6 +1278,16 @@ mod tests {
     use super::*;
     const OK: fn() -> Value = || json!([{"user":"a","ok":true,"message":"x"}]);
     const BAD: fn() -> Value = || json!([{"user":"a","ok":true,"message":"x"},{"user":"ghost","ok":false,"message":"no such user"}]);
+
+    #[test]
+    fn forwarded_for_uses_the_proxys_entry_not_the_clients() {
+        // the client sent "1.2.3.4"; the proxy appended the real peer
+        assert_eq!(last_forwarded("1.2.3.4, 203.0.113.9").as_deref(), Some("203.0.113.9"));
+        assert_eq!(last_forwarded("203.0.113.9").as_deref(), Some("203.0.113.9"));
+        assert_eq!(last_forwarded("2001:db8::1").as_deref(), Some("2001:db8::1"));
+        assert_eq!(last_forwarded("1.2.3.4, not-an-ip"), None);
+        assert_eq!(last_forwarded(""), None);
+    }
 
     #[test]
     fn silence_limit_scales_with_interval() {

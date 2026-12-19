@@ -43,7 +43,13 @@ fn write_marker(p: &Path, state: &str, detail: &str) {
         let _ = fs::create_dir_all(d);
     }
     let tmp = p.with_extension("tmp");
-    if fs::write(&tmp, serde_json::to_vec(&m).unwrap()).and_then(|_| fs::rename(&tmp, p)).is_err() {
+    let _ = fs::remove_file(&tmp);
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(&serde_json::to_vec(&m).unwrap())
+    };
+    if write().and_then(|_| fs::rename(&tmp, p)).is_err() {
         eprintln!("warning: cannot write update marker {}", p.display());
     }
 }

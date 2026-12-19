@@ -14,6 +14,7 @@ Restart=always
 RestartSec=5
 # Needs root to write other users' ~/.ssh/authorized_keys and chown them.
 StateDirectory=pubkey-agent
+StateDirectoryMode=0700    # the state file holds this host's token
 # No filesystem sandbox (ProtectSystem etc.): the optional update_command in config.toml must be
 # able to run apt/dnf/pacman as root and write anywhere. Without an update_command you can
 # harden this unit again, e.g. NoNewPrivileges=yes, ProtectSystem=strict and

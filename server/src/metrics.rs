@@ -6,14 +6,14 @@ impl App {
     pub fn store_metrics(&self, host_id: i64, m: &MetricsSample) {
         // A misbehaving agent must not be able to flood the database.
         {
-            let mut last = self.last_metric.lock().unwrap();
+            let mut last = self.last_metric.lk();
             let t = now_ms();
             if last.get(&host_id).map_or(false, |p| t - p < 900) {
                 return;
             }
             last.insert(host_id, t);
         }
-        let db = self.db.lock().unwrap();
+        let db = self.db.lk();
         let _ = db.execute(
             "INSERT INTO metrics(host_id, ts_ms, cpu, mem_total, mem_used, swap_total, swap_used, load1, disk_r, disk_w, net_rx, net_tx, fs_total, fs_used, uptime)
              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -27,16 +27,20 @@ impl App {
 
     pub fn prune_metrics(&self) {
         let cutoff = now_ms() - self.metrics_retention_days * 86_400_000;
-        let db = self.db.lock().unwrap();
+        let db = self.db.lk();
         let _ = db.execute("DELETE FROM metrics WHERE ts_ms < ?", [cutoff]);
         let _ = db.execute("DELETE FROM sessions WHERE expires_at < ?", [now()]);
+        let _ = db.execute("DELETE FROM audit WHERE ts_ms < ?", [now_ms() - self.audit_retention_days * 86_400_000]);
+        let _ = db.execute("DELETE FROM jobs WHERE created_ms < ? AND status != 'running'", [now_ms() - self.jobs_retention_days * 86_400_000]);
+        drop(db);
+        self.prune_security_state();
     }
 }
 
 /// Latest sample for every host, for the dashboard overview.
 pub async fn latest(State(app): St, h: HeaderMap) -> ApiResult<Vec<Value>> {
     app.can_view(&h)?;
-    let db = app.db.lock().unwrap();
+    let db = app.db.lk();
     let mut st = db
         .prepare(
             "SELECT h.id, h.hostname, h.caps, m.ts_ms, m.cpu, m.mem_total, m.mem_used, m.swap_total, m.swap_used, m.load1,
@@ -89,7 +93,7 @@ pub async fn history(State(app): St, h: HeaderMap, Path(id): Path<i64>, axum::ex
     let span = range_ms(q.range.as_deref().unwrap_or("1h")).ok_or_else(|| bad("range must be 1h, 6h, 24h, 7d or 30d"))?;
     let bucket = (span / 240).max(1000);
     let since = now_ms() - span;
-    let db = app.db.lock().unwrap();
+    let db = app.db.lk();
     let mut st = db
         .prepare(
             "SELECT (ts_ms / ?1) * ?1 AS b, AVG(cpu), AVG(mem_used), MAX(mem_total), AVG(swap_used), MAX(swap_total), AVG(load1),

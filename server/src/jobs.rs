@@ -35,7 +35,7 @@ pub async fn create_jobs(State(app): St, h: HeaderMap, Json(req): Json<NewJob>) 
     let feature = req.op.feature();
     let mut out = vec![];
     for host_id in &req.host_ids {
-        let db = app.db.lock().unwrap();
+        let db = app.db.lk();
         let row: Option<(String, Option<String>)> = db
             .query_row("SELECT hostname, caps FROM hosts WHERE id = ?", [host_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
@@ -66,7 +66,7 @@ pub async fn create_jobs(State(app): St, h: HeaderMap, Json(req): Json<NewJob>) 
         let job_id = db.last_insert_rowid();
         let mut detail = refusal;
         if detail.is_none() {
-            let sent = app.hub.lock().unwrap().get(host_id).map_or(false, |c| c.tx.send(ServerMessage::Job { id: job_id, op: req.op.clone() }).is_ok());
+            let sent = app.hub.lk().get(host_id).map_or(false, |c| c.tx.send(ServerMessage::Job { id: job_id, op: req.op.clone() }).is_ok());
             if !sent {
                 let _ = db.execute("UPDATE jobs SET status='failed', output='the host went offline', finished_ms=? WHERE id=?", params![now_ms(), job_id]);
                 detail = Some("the host went offline".into());
@@ -107,24 +107,31 @@ pub struct JobsQuery {
 const COLS: &str = "id, host_id, op, summary, status, created_ms, finished_ms, actor, output";
 
 pub async fn list_jobs(State(app): St, h: HeaderMap, axum::extract::Query(q): axum::extract::Query<JobsQuery>) -> ApiResult<Vec<Value>> {
-    app.can_view(&h)?;
+    let who = app.can_view(&h)?;
+    // Job history and output can contain user and package lists: admins see all of it, a viewer
+    // only the jobs it started itself (the listings it is allowed to request).
+    let only_actor: Option<String> = (who.role != auth::Role::Admin).then(|| who.name.clone());
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
-    let db = app.db.lock().unwrap();
+    let db = app.db.lk();
     let mut st = db
-        .prepare(&format!("SELECT {COLS} FROM jobs WHERE (?1 IS NULL OR host_id = ?1) AND op NOT LIKE '%\"pkg_list\"%' AND op NOT LIKE '%\"service_list\"%' AND op NOT LIKE '%\"user_list\"%' ORDER BY id DESC LIMIT ?2"))
+        .prepare(&format!("SELECT {COLS} FROM jobs WHERE (?1 IS NULL OR host_id = ?1) AND op NOT LIKE '%\"pkg_list\"%' AND op NOT LIKE '%\"service_list\"%' AND op NOT LIKE '%\"user_list\"%' AND (?3 IS NULL OR actor = ?3) ORDER BY id DESC LIMIT ?2"))
         .map_err(ise)?;
-    let v = st.query_map(params![q.host_id, limit], |r| job_json(r, false)).map_err(ise)?.collect::<Result<Vec<_>, _>>().map_err(ise)?;
+    let v = st.query_map(params![q.host_id, limit, only_actor], |r| job_json(r, false)).map_err(ise)?.collect::<Result<Vec<_>, _>>().map_err(ise)?;
     Ok(Json(v))
 }
 
 pub async fn get_job(State(app): St, h: HeaderMap, Path(id): Path<i64>) -> ApiResult<Value> {
-    app.can_view(&h)?;
-    let db = app.db.lock().unwrap();
-    db.query_row(&format!("SELECT {COLS} FROM jobs WHERE id = ?"), [id], |r| job_json(r, true))
+    let who = app.can_view(&h)?;
+    let db = app.db.lk();
+    let job = db
+        .query_row(&format!("SELECT {COLS} FROM jobs WHERE id = ?"), [id], |r| job_json(r, true))
         .optional()
         .map_err(ise)?
-        .map(Json)
-        .ok_or((StatusCode::NOT_FOUND, "no such job".into()))
+        .ok_or((StatusCode::NOT_FOUND, "no such job".into()))?;
+    if who.role != auth::Role::Admin && job["actor"].as_str() != Some(who.name.as_str()) {
+        return Err((StatusCode::FORBIDDEN, "viewers can only see jobs they started themselves".into()));
+    }
+    Ok(Json(job))
 }
 
 /// Agent -> server: the outcome of a job it was given.
@@ -138,7 +145,7 @@ pub async fn agent_job_result(State(app): St, headers: HeaderMap, Json(r): Json<
         }
         output = format!("[...truncated...]\n{}", &output[cut..]);
     }
-    let db = app.db.lock().unwrap();
+    let db = app.db.lk();
     let n = db
         .execute(
             "UPDATE jobs SET status=?, output=?, finished_ms=? WHERE id=? AND host_id=? AND status='running'",

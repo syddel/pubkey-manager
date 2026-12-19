@@ -4,12 +4,9 @@
 //! keys the server sent: anything not on the list is removed. (Users the server
 //! has never mentioned are never touched.)
 
-use std::{
-    fs,
-    io::Write,
-    os::unix::fs::{chown, DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
-};
+use std::path::PathBuf;
+#[cfg(test)]
+use std::fs;
 
 /// First line of every file the agent writes; also tells us the file is already ours.
 pub const HEADER: &str = "# Managed by pubkey-manager. Keys not on the server's list are removed; local edits are overwritten.";
@@ -56,43 +53,97 @@ pub fn lookup_user(name: &str) -> Result<UserInfo, String> {
     })
 }
 
-fn is_real_dir(p: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(p) {
-        Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a symlink; refusing", p.display())),
-        Ok(m) if m.is_dir() => Ok(true),
-        Ok(_) => Err(format!("{} exists but is not a directory", p.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.to_string()),
-    }
+// The agent runs as root, but the directories it writes into belong to the (unprivileged) user,
+// who can rename or replace anything inside them at any moment. Checking a path and then using
+// that path would leave a window in which the user swaps `.ssh` for a symlink and has root write
+// somewhere else. So everything below works relative to directory file descriptors opened with
+// O_NOFOLLOW: once a directory is open, it stays that directory whatever happens to its name.
+
+use std::{
+    ffi::CString,
+    fs::File,
+    io::{Error, ErrorKind, Read},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+};
+
+fn cs(s: &str) -> std::io::Result<CString> {
+    CString::new(s).map_err(|_| Error::new(ErrorKind::InvalidInput, "NUL in path"))
+}
+
+fn check(r: libc::c_int) -> std::io::Result<libc::c_int> {
+    if r < 0 { Err(Error::last_os_error()) } else { Ok(r) }
+}
+
+/// Open a directory without following a symlink in the last component.
+fn open_dir(dir: Option<RawFd>, name: &str) -> std::io::Result<OwnedFd> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let c = cs(name)?;
+    let fd = match dir {
+        Some(d) => unsafe { libc::openat(d, c.as_ptr(), flags) },
+        None => unsafe { libc::open(c.as_ptr(), flags) },
+    };
+    check(fd).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_file(dir: RawFd, name: &str, flags: libc::c_int, mode: u32) -> std::io::Result<File> {
+    let c = cs(name)?;
+    let fd = unsafe { libc::openat(dir, c.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, mode as libc::c_uint) };
+    check(fd).map(|fd| unsafe { File::from_raw_fd(fd) })
+}
+
+fn is_link_error(e: &Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR))
+}
+
+fn fchown(fd: RawFd, uid: u32, gid: u32) -> std::io::Result<()> {
+    check(unsafe { libc::fchown(fd, uid, gid) }).map(|_| ())
 }
 
 /// Make `keys` the complete contents of the user's authorized_keys. Returns a short status.
 ///
-/// Hardening: refuses symlinked `.ssh` / `authorized_keys` (this runs as root
-/// inside a user-writable directory), writes via an O_EXCL temp file + rename,
-/// and forces mode 0600 / correct ownership.
+/// Hardening: refuses a symlinked home, `.ssh` or `authorized_keys`; all operations go through
+/// directory file descriptors opened with O_NOFOLLOW (see above); the new file is written via an
+/// O_EXCL temp file and renamed into place with mode 0600 and the user's ownership.
 pub fn apply_user(user: &UserInfo, keys: &[String]) -> Result<String, String> {
-    let ssh = user.home.join(".ssh");
-    let target = ssh.join("authorized_keys");
-
-    if !is_real_dir(&user.home)? {
-        return if keys.is_empty() { Ok("no home directory; nothing to remove".into()) } else { Err(format!("home {} does not exist", user.home.display())) };
-    }
-    if !is_real_dir(&ssh)? {
-        if keys.is_empty() {
-            return Ok("nothing to remove".into());
+    let home = match open_dir(None, &user.home.to_string_lossy()) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return if keys.is_empty() { Ok("no home directory; nothing to remove".into()) } else { Err(format!("home {} does not exist", user.home.display())) };
         }
-        fs::DirBuilder::new().mode(0o700).create(&ssh).map_err(|e| format!("create .ssh: {e}"))?;
-        chown(&ssh, Some(user.uid), Some(user.gid)).map_err(|e| format!("chown .ssh: {e}"))?;
-    }
-
-    let existing = match fs::symlink_metadata(&target) {
-        Ok(m) if m.file_type().is_symlink() => return Err("authorized_keys is a symlink; refusing".into()),
-        Ok(_) => fs::read_to_string(&target).map_err(|e| format!("read: {e}"))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.to_string()),
+        Err(e) if is_link_error(&e) => return Err(format!("{} is a symlink or not a directory; refusing", user.home.display())),
+        Err(e) => return Err(format!("open home: {e}")),
     };
-    if keys.is_empty() && existing.is_empty() && !target.exists() {
+    let ssh = match open_dir(Some(home.as_raw_fd()), ".ssh") {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if keys.is_empty() {
+                return Ok("nothing to remove".into());
+            }
+            let c = cs(".ssh").map_err(|e| e.to_string())?;
+            check(unsafe { libc::mkdirat(home.as_raw_fd(), c.as_ptr(), 0o700) }).map_err(|e| format!("create .ssh: {e}"))?;
+            let fd = open_dir(Some(home.as_raw_fd()), ".ssh").map_err(|e| format!("open .ssh: {e}"))?;
+            fchown(fd.as_raw_fd(), user.uid, user.gid).map_err(|e| format!("chown .ssh: {e}"))?;
+            fd
+        }
+        Err(e) if is_link_error(&e) => return Err(format!("{}/.ssh is a symlink or not a directory; refusing", user.home.display())),
+        Err(e) => return Err(format!("open .ssh: {e}")),
+    };
+    let sshfd = ssh.as_raw_fd();
+
+    let (existing, existed) = match open_file(sshfd, "authorized_keys", libc::O_RDONLY, 0) {
+        Ok(mut f) => {
+            if !f.metadata().map_err(|e| format!("read: {e}"))?.is_file() {
+                return Err("authorized_keys is not a regular file; refusing".into());
+            }
+            let mut text = String::new();
+            f.read_to_string(&mut text).map_err(|e| format!("read: {e}"))?;
+            (text, true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (String::new(), false),
+        Err(e) if is_link_error(&e) => return Err("authorized_keys is a symlink; refusing".into()),
+        Err(e) => return Err(format!("read: {e}")),
+    };
+    if keys.is_empty() && existing.is_empty() && !existed {
         return Ok("nothing to do".into());
     }
     let updated = render(keys);
@@ -101,25 +152,36 @@ pub fn apply_user(user: &UserInfo, keys: &[String]) -> Result<String, String> {
     }
     // First takeover of a file with foreign content: keep a copy so nothing is lost for good.
     let removed = foreign_keys(&existing);
-    let backup = ssh.join(BACKUP);
-    if removed > 0 && !backup.exists() {
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&backup).map_err(|e| format!("backup: {e}"))?;
-        f.write_all(existing.as_bytes()).map_err(|e| format!("backup: {e}"))?;
-        chown(&backup, Some(user.uid), Some(user.gid)).map_err(|e| format!("backup chown: {e}"))?;
+    if removed > 0 {
+        match open_file(sshfd, BACKUP, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600) {
+            Ok(mut f) => {
+                use std::io::Write;
+                f.write_all(existing.as_bytes()).map_err(|e| format!("backup: {e}"))?;
+                fchown(f.as_raw_fd(), user.uid, user.gid).map_err(|e| format!("backup chown: {e}"))?;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {} // an earlier backup is kept
+            Err(e) => return Err(format!("backup: {e}")),
+        }
     }
 
-    let tmp = ssh.join(format!(".authorized_keys.pkm-{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
+    let tmp = format!(".authorized_keys.pkm-{}", std::process::id());
     let write = || -> std::io::Result<()> {
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        use std::io::Write;
+        let ctmp = cs(&tmp)?;
+        unsafe { libc::unlinkat(sshfd, ctmp.as_ptr(), 0) };
+        let mut f = open_file(sshfd, &tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)?;
         f.write_all(updated.as_bytes())?;
         f.sync_all()?;
-        chown(&tmp, Some(user.uid), Some(user.gid))?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&tmp, &target)
+        fchown(f.as_raw_fd(), user.uid, user.gid)?;
+        check(unsafe { libc::fchmod(f.as_raw_fd(), 0o600) })?;
+        let target = cs("authorized_keys")?;
+        check(unsafe { libc::renameat(sshfd, ctmp.as_ptr(), sshfd, target.as_ptr()) })?;
+        Ok(())
     };
     write().map_err(|e| {
-        let _ = fs::remove_file(&tmp);
+        if let Ok(c) = cs(&tmp) {
+            unsafe { libc::unlinkat(sshfd, c.as_ptr(), 0) };
+        }
         format!("write: {e}")
     })?;
     Ok(format!("authorized_keys now holds exactly {} key(s); {removed} other entr{} removed", keys.len(), if removed == 1 { "y" } else { "ies" }))
@@ -184,6 +246,27 @@ mod tests {
         fs::write(&p, format!("a-manual-key\n# BEGIN pubkey-manager\n{}\n# END pubkey-manager\n", k("old"))).unwrap();
         apply_user(&u, &[k("1")]).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), format!("{HEADER}\n{}\n", k("1")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_symlinked_ssh_dir_and_home() {
+        let (u, dir) = setup("symdir");
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join(".ssh")).unwrap();
+        let e = apply_user(&u, &[k("1")]).unwrap_err();
+        assert!(e.contains("symlink"), "{e}");
+        assert!(fs::read_dir(&elsewhere).unwrap().next().is_none(), "nothing may be written through the symlink");
+
+        let real = dir.join("realhome");
+        fs::create_dir_all(&real).unwrap();
+        let link = dir.join("linkhome");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let u2 = UserInfo { uid: u.uid, gid: u.gid, home: link };
+        let e = apply_user(&u2, &[k("1")]).unwrap_err();
+        assert!(e.contains("symlink"), "{e}");
+        assert!(!real.join(".ssh").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

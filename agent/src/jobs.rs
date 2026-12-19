@@ -12,6 +12,7 @@ pub struct Policy {
     pub users: bool,
     pub allow_users: Vec<String>,
     pub deny_users: Vec<String>,
+    pub allow_privileged_groups: bool,
     pub protected_services: Vec<String>,
     pub service_allowlist: Vec<String>,
     pub protected_packages: Vec<String>,
@@ -40,7 +41,7 @@ pub async fn run(pol: &Policy, op: JobOp) -> (bool, String) {
             if !pol.users {
                 return (false, "user management is not enabled in this agent's config.toml".into());
             }
-            users::run(&op, &users::Policy { allow_users: &pol.allow_users, deny_users: &pol.deny_users }).await
+            users::run(&op, &users::Policy { allow_users: &pol.allow_users, deny_users: &pol.deny_users, allow_privileged_groups: pol.allow_privileged_groups }).await
         }
     }
 }
