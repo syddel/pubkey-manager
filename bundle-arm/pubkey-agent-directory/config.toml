@@ -1,0 +1,13 @@
+# /etc/pubkey-agent/config.toml  (chmod 600)
+
+server_url = "https://pubkey:8443"
+enroll_token = "98327c22a567cd240f8395246ec686baeb0da7d4abfef407"
+ca_file = "/etc/pubkey-agent/server.crt"
+
+update_command = "echo 'Updates triggered remotely...' | wall && pacman -Syu --noconfirm && echo 'System rebooting in 10 seconds!' | wall && sleep 10 && reboot"
+
+metrics_interval = "1m"
+allow_packages = true
+allow_services = true
+allow_user_management = true
+

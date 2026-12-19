@@ -538,7 +538,7 @@ async fn agent_socket(app: Arc<App>, host_id: i64, sock: WebSocket, remote_ip: S
     let metrics_ms = {
         let db = app.db.lk();
         let caps: Option<String> = db.query_row("SELECT caps FROM hosts WHERE id=?", [host_id], |r| r.get(0)).ok();
-        let _ = db.execute("UPDATE hosts SET remote_ip=?, last_seen=? WHERE id=?", params![remote_ip, now_ms(), host_id]);
+        let _ = db.execute("UPDATE hosts SET remote_ip=?, last_seen=? WHERE id=?", params![remote_ip, now(), host_id]);
         caps.and_then(|c| serde_json::from_str::<Capabilities>(&c).ok()).map_or(0, |c| c.metrics_secs as i64 * 1000)
     };
     app.activity.lk().insert(host_id, now_ms());
@@ -564,6 +564,8 @@ async fn agent_socket(app: Arc<App>, host_id: i64, sock: WebSocket, remote_ip: S
                     match serde_json::from_str::<ClientMessage>(&t) {
                         Ok(ClientMessage::Metrics(m)) => {
                             app.store_metrics(host_id, &m);
+                            // "Seen" is the last time anything was heard from the host.
+                            let _ = app.db.lk().execute("UPDATE hosts SET last_seen=? WHERE id=?", params![now(), host_id]);
                             app.metrics_changed();
                         }
                         Ok(ClientMessage::Hello(h)) => {
@@ -572,7 +574,7 @@ async fn agent_socket(app: Arc<App>, host_id: i64, sock: WebSocket, remote_ip: S
                                 let db = app.db.lk();
                                 let _ = db.execute(
                                     "UPDATE hosts SET hostname=?, ips=?, agent_version=?, last_seen=? WHERE id=?",
-                                    params![h.hostname, ips, h.agent_version, now_ms(), host_id],
+                                    params![h.hostname, ips, h.agent_version, now(), host_id],
                                 );
                                 drop(db);
                                 app.changed();
@@ -1205,6 +1207,8 @@ async fn main() {
             db.execute(&format!("ALTER TABLE hosts ADD COLUMN {col} {ty}"), []).expect("migrate schema");
         }
     }
+    // An earlier build stored last_seen in milliseconds for some updates; "Seen" expects seconds.
+    let _ = db.execute("UPDATE hosts SET last_seen = last_seen / 1000 WHERE last_seen > 100000000000", []);
     let app = Arc::new(App {
         db: Mutex::new(db),
         admin_hash: sha256_hex(&admin),
