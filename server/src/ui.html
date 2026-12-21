@@ -13,7 +13,7 @@ header h1{font-size:16px;margin:0;flex:1}main{max-width:1100px;margin:0 auto;pad
 section{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:16px}
 h2{font-size:14px;margin:0 0 12px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut)}
 table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--bd);vertical-align:top}
-th{color:var(--mut);font-weight:500;font-size:12px}td.m{font-family:ui-monospace,monospace;font-size:12px;word-break:break-all}
+th{color:var(--mut);font-weight:500;font-size:12px}td.nw,.nw{white-space:nowrap}td.ips{word-break:normal}td.hostc{padding-right:28px}td.m{font-family:ui-monospace,monospace;font-size:12px;word-break:break-all}
 input,select,textarea,button{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--bd);border-radius:6px;padding:6px 10px}
 button{cursor:pointer;background:var(--ac);color:#fff;border-color:var(--ac)}button.s{background:none;color:var(--fg);border-color:var(--bd)}button.d{background:none;color:var(--bad);border-color:var(--bd)}
 form{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}textarea{flex:1 1 360px;min-height:34px;font-family:ui-monospace,monospace;font-size:12px}
@@ -90,7 +90,7 @@ button.xs{padding:2px 8px;font-size:12px}
 td.act{white-space:nowrap;text-align:right}td.act button{margin-left:4px}
 .hint{color:var(--mut);font-size:12px;margin:6px 0}
 </style></head><body>
-<header><h1>pubkey-manager</h1><div class="lb" id="loginbox"><input id="user" placeholder="username (blank = admin token)" size="24" autocomplete="username"><input id="tok" type="password" placeholder="password or admin token" size="22" autocomplete="current-password"><button id="login">Sign in</button></div>
+<header><h1>pubkey-manager<span id="ver" class="mut" style="font-size:13px;font-weight:400;margin-left:8px"></span></h1><div class="lb" id="loginbox"><input id="user" placeholder="username (blank = admin token)" size="24" autocomplete="username"><input id="tok" type="password" placeholder="password or admin token" size="22" autocomplete="current-password"><button id="login">Sign in</button></div>
 <div class="lb" id="userbox" hidden><span id="live" class="dot offline" title="Not live: use Refresh" style="margin-right:6px"></span><span id="who" class="mut"></span><button id="logout" class="s">Sign out</button></div><button id="refresh" class="s">Refresh</button></header>
 <div id="err"></div><div id="note" class="ok" style="padding:0 20px"></div>
 <nav class="tabs" role="tablist"><button id="tab-hosts" role="tab" aria-selected="true" aria-controls="p-hosts">Hosts <span class="n" id="n-hosts"></span></button><button id="tab-dashboard" role="tab" aria-selected="false" aria-controls="p-dashboard">Dashboard</button><button id="tab-manage" role="tab" aria-selected="false" aria-controls="p-manage">Manage</button><button id="tab-keys" role="tab" aria-selected="false" aria-controls="p-keys">Public keys <span class="n" id="n-keys"></span></button><button id="tab-grants" role="tab" aria-selected="false" aria-controls="p-grants">Grants <span class="n" id="n-grants"></span></button><button id="tab-accounts" class="adm" role="tab" aria-selected="false" aria-controls="p-accounts">Accounts</button><button id="tab-audit" class="adm" role="tab" aria-selected="false" aria-controls="p-audit">Audit log</button></nav>
@@ -197,10 +197,10 @@ function render(){
     const bad=(x.results||[]).filter(r=>!r.ok);
     const chk=h('input',{type:'checkbox',className:'rowchk',checked:selected.has(x.id),title:'Select '+x.hostname,onchange:e=>{e.target.checked?selected.add(x.id):selected.delete(x.id);e.target.closest('tr').classList.toggle('sel',e.target.checked);syncSel()}});
     return h('tr',{className:selected.has(x.id)?'sel':''},h('td',{className:'chk'},chk),h('td',{className:'dotc'},h('span',{className:'dot '+x.status,title:x.status_detail})),
-      h('td',{},x.hostname,h('div',{className:'mut'},'#'+x.id+' · agent '+x.agent_version)),
-      h('td',{className:'m'},hostIps(x).join(', ')),
-      h('td',{},ago(x.last_seen)),
-      h('td',{},h('span',{className:x.in_sync?'ok':'warn'},x.in_sync?'in sync':'pending ('+(x.reported_revision||'no report')+' → '+x.desired_revision+')'),
+      h('td',{className:'nw hostc'},x.hostname,h('div',{className:'mut'},'#'+x.id+' · agent '+x.agent_version)),
+      h('td',{className:'m ips'},...hostIps(x).flatMap((ip,i)=>[i?' ':null,h('span',{className:'nw'},ip+(i<hostIps(x).length-1?',':''))])),
+      h('td',{className:'nw'},ago(x.last_seen)),
+      h('td',{className:x.in_sync?'nw':''},h('span',{className:x.in_sync?'ok':'warn'},x.in_sync?'in sync':'pending ('+(x.reported_revision||'no report')+' → '+x.desired_revision+')'),
         bad.map(r=>h('div',{className:'bad'},r.user+': '+r.message))),
       h('td',{style:'text-align:right;white-space:nowrap'},Object.assign(h('button',{className:'s more',title:'Actions for '+x.hostname,'aria-haspopup':'menu','aria-label':'Actions for '+x.hostname},'⋯'),
         {onclick:ev=>{ev.stopPropagation();openMenu(ev.currentTarget,x)}})))
@@ -290,6 +290,7 @@ function applyAuth(){
   const on=!!tok&&!!me;
   $('#loginbox').hidden=on;$('#userbox').hidden=!on;
   $('#who').textContent=on?me.username+' ('+me.role+')':'';
+  $('#ver').textContent=on&&me.version?'('+me.version+')':'';
   document.body.classList.toggle('viewer',on&&me.role!=='admin');
   $('#mypw').hidden=!on||me.username==='token';
 }
@@ -606,7 +607,7 @@ $('#mypw').onsubmit=e=>{e.preventDefault();const f=e.target;return press(f.query
 let auditRows=[];
 async function loadAudit(){if(!isAdmin())return;try{auditRows=await api('GET','/audit?limit=500');renderAudit()}catch(e){fail(e)}}
 function renderAudit(){const q=matcher('#q-audit');const rows=auditRows.filter(a=>q(a.actor+' '+a.action+' '+a.target+' '+a.detail+' '+a.ip));
-  $('#audit').replaceChildren(rows.length?table(['When','Who','Action','Target','Detail','From'],rows.map(a=>h('tr',{},h('td',{},when(a.ts_ms)),h('td',{},a.actor),h('td',{className:'m'},a.action),h('td',{},a.target),h('td',{className:'mut'},a.detail),h('td',{className:'m'},a.ip)))):h('p',{className:'mut'},'Nothing logged yet.'))}
+  $('#audit').replaceChildren(rows.length?table(['When','Who','Action','Target','Detail','From'],rows.map(a=>h('tr',{},h('td',{},when(a.ts_ms)),h('td',{},a.actor),h('td',{className:'m'},a.action),h('td',{},a.target),h('td',{className:'mut'},a.detail),h('td',{className:'m nw'},a.ip)))):h('p',{className:'mut'},'Nothing logged yet.'))}
 $('#q-audit').oninput=renderAudit;
 
 // ======================= tabs ====================================
@@ -675,5 +676,6 @@ function stopEvents(){if(live.ctl){live.ctl.abort();live.ctl=null}for(const k in
 setInterval(()=>{if(tok&&curTab==='hosts'&&!document.hidden&&!menuEl&&!(document.activeElement&&document.activeElement.closest&&document.activeElement.closest('#hosts')))render()},30000);
 
 showTab('hosts');applyAuth();
-if(tok&&me){load();startEvents()}
+if(tok&&me){load();startEvents();
+  api('GET','/me').then(m=>{me=m;sessionStorage.setItem('me',JSON.stringify(m));applyAuth()}).catch(()=>{})}
 </script></body></html>

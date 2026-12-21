@@ -109,8 +109,12 @@ enum EventKind {
     Metrics,
 }
 
-/// A connected agent that has sent nothing for this long (3 missed metrics samples plus grace)
-/// is treated as gone: its connection is dropped and its dot turns grey.
+tokio::task_local! {
+    /// The client address of the request being handled, so every audit entry can record where the
+    /// action came from without each handler having to pass it along.
+    static CLIENT_IP: String;
+}
+
 fn env_days(k: &str, default: i64) -> i64 {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).filter(|d: &i64| *d > 0).unwrap_or(default)
 }
@@ -119,6 +123,8 @@ fn env_days(k: &str, default: i64) -> i64 {
 const IP_MAX_FAILS: u32 = 20;
 const IP_WINDOW_MS: i64 = 5 * 60 * 1000;
 
+/// A connected agent that has sent nothing for this long (3 missed metrics samples plus grace)
+/// is treated as gone: its connection is dropped and its dot turns grey.
 fn silence_limit_ms(metrics_ms: i64) -> i64 {
     (3 * metrics_ms + 10_000).max(30_000)
 }
@@ -131,7 +137,7 @@ struct App {
     /// Connected agents (one live connection per host).
     hub: Mutex<HashMap<i64, Conn>>,
     next_conn: AtomicU64,
-    /// Failed logins per username: (count, locked-until ms).
+    /// Failed logins per "username|address": (count, time of the last failure in ms).
     login_fail: Mutex<HashMap<String, (u32, i64)>>,
     last_metric: Mutex<HashMap<i64, i64>>,
     metrics_retention_days: i64,
@@ -1032,7 +1038,7 @@ async fn guard(State(app): St, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: 
     let mut resp = if counted && app.ip_blocked(&ip) {
         (StatusCode::TOO_MANY_REQUESTS, "too many failed attempts from this address; try again in a few minutes").into_response()
     } else {
-        let r = next.run(req).await;
+        let r = CLIENT_IP.scope(ip.clone(), next.run(req)).await;
         if counted && r.status() == StatusCode::UNAUTHORIZED {
             app.ip_failed(&ip);
         }

@@ -261,6 +261,8 @@ Open the server URL, sign in (blank username + the admin token, or a named accou
   `Referrer-Policy: no-referrer` and `Cache-Control: no-store` (API); the page builds all content as
   text, never HTML. Behind Apache also send HSTS (see `deploy/apache-pubkey.conf`). The audit log is
   kept `PKM_AUDIT_RETENTION_DAYS` (default 365) and finished jobs `PKM_JOBS_RETENTION_DAYS` (90).
+* The audit log's *From* column records the client address of every action. Behind a reverse proxy it
+  shows the proxy's own address unless `PKM_TRUST_PROXY=1` is set in `/etc/pubkey-server/env`.
 * With `PKM_TRUST_PROXY=1` the server trusts the **last** `X-Forwarded-For` entry (the one a single
   proxy appended), so put exactly one proxy in front and firewall the server's own port.
 * Viewers see the dashboard, hosts, keys and grants, and only the jobs they started themselves.

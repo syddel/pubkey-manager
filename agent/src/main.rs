@@ -258,8 +258,54 @@ fn hostname() -> String {
     fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "unknown".into())
 }
 
+/// Is this an address worth showing? Not loopback, link-local (fe80::/10, 169.254/16), multicast
+/// or unspecified.
+fn usable_ip(ip: &std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(a) => !(a.is_loopback() || a.is_link_local() || a.is_multicast() || a.is_unspecified() || a.is_broadcast()),
+        IpAddr::V6(a) => !(a.is_loopback() || a.is_multicast() || a.is_unspecified() || (a.segments()[0] & 0xffc0) == 0xfe80),
+    }
+}
+
+/// Addresses of all network interfaces that are up, read straight from the kernel (getifaddrs).
+/// This replaces `hostname -I`, whose flags differ between distributions: the Arch Linux
+/// `hostname` (inetutils) does not list all addresses the way Debian, Ubuntu and Fedora's does.
+fn interface_ips() -> Vec<String> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let mut out: Vec<String> = vec![];
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return out;
+    }
+    let mut cur = list;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        if ifa.ifa_addr.is_null() || (ifa.ifa_flags & libc::IFF_UP as u32) == 0 {
+            continue;
+        }
+        let ip = match unsafe { (*ifa.ifa_addr).sa_family } as i32 {
+            libc::AF_INET => {
+                let sa = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                std::net::IpAddr::V4(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)))
+            }
+            libc::AF_INET6 => {
+                let sa = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+                std::net::IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr))
+            }
+            _ => continue,
+        };
+        if usable_ip(&ip) && !out.contains(&ip.to_string()) {
+            out.push(ip.to_string());
+        }
+    }
+    unsafe { libc::freeifaddrs(list) };
+    out
+}
+
 /// Best-effort list of this host's IPs: the address used to reach the server
-/// (no packets are sent), plus whatever `hostname -I` reports.
+/// (no packets are sent) first, then every other usable interface address.
 fn local_ips(server_url: &str) -> Vec<String> {
     use std::net::{ToSocketAddrs, UdpSocket};
     let mut ips = vec![];
@@ -272,11 +318,9 @@ fn local_ips(server_url: &str) -> Vec<String> {
             ips.push(ip);
         }
     }
-    if let Ok(out) = std::process::Command::new("hostname").arg("-I").output() {
-        for ip in String::from_utf8_lossy(&out.stdout).split_whitespace() {
-            if !ips.iter().any(|i| i == ip) {
-                ips.push(ip.to_string());
-            }
+    for ip in interface_ips() {
+        if !ips.iter().any(|i| *i == ip) {
+            ips.push(ip);
         }
     }
     ips
@@ -746,6 +790,24 @@ fn usage() -> ! {
 mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn usable_ip_filters_noise() {
+        for ok in ["192.168.1.5", "10.0.0.2", "2001:db8::1", "fd00::5"] {
+            assert!(usable_ip(&ok.parse().unwrap()), "{ok}");
+        }
+        for no in ["127.0.0.1", "::1", "169.254.1.1", "fe80::1", "febf::1", "224.0.0.1", "ff02::1", "0.0.0.0", "::"] {
+            assert!(!usable_ip(&no.parse().unwrap()), "{no}");
+        }
+    }
+
+    #[test]
+    fn interface_ips_match_the_system() {
+        let mine = interface_ips();
+        for ip in String::from_utf8_lossy(&std::process::Command::new("hostname").arg("-I").output().unwrap().stdout).split_whitespace() {
+            assert!(mine.iter().any(|m| m == ip), "{ip} missing from {mine:?}");
+        }
+    }
 
     #[test]
     fn intervals() {

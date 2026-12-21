@@ -79,7 +79,8 @@ impl App {
     }
 
     pub fn audit(&self, who: &Actor, action: &str, target: &str, detail: &str) {
-        self.audit_raw(&who.name, action, target, detail, "");
+        let ip = CLIENT_IP.try_with(|i| i.clone()).unwrap_or_default();
+        self.audit_raw(&who.name, action, target, detail, &ip);
     }
 
     pub fn audit_raw(&self, actor: &str, action: &str, target: &str, detail: &str, ip: &str) {
@@ -206,7 +207,8 @@ pub async fn logout(State(app): St, headers: HeaderMap) -> ApiResult<Value> {
 
 pub async fn me(State(app): St, h: HeaderMap) -> ApiResult<Value> {
     let a = app.can_view(&h)?;
-    Ok(Json(json!({"username": a.name, "role": a.role.as_str()})))
+    // The version is only shown to signed-in users, not to anyone who can reach the login page.
+    Ok(Json(json!({"username": a.name, "role": a.role.as_str(), "version": env!("CARGO_PKG_VERSION")})))
 }
 
 #[derive(Deserialize)]
