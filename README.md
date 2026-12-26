@@ -63,11 +63,27 @@ update_command = "apt-get update && apt-get -y upgrade && apt-get -y dist-upgrad
 
 * The command exists **only** in the agent's own config; the server can trigger it but can never
   supply or change it (a compromised server cannot run arbitrary commands). It runs as root via
-  `/bin/sh -c`; use non-interactive flags (`-y`). Output goes to the agent's journal.
+  `/bin/sh -c`; use non-interactive flags (`-y`). Its output (stdout and stderr, in order) is sent
+  to the server when it finishes - see `update_log_keep` below.
 * The dot is amber while it runs. It returns to green when the command finishes — or, if the host
   rebooted, when the agent reconnects — and turns red if the command exits non-zero, exceeds
   `update_timeout_secs` (default 7200, the whole process group is killed) or never reports back
-  within 3 h. No output is shown in the UI.
+  within 3 h.
+* **Update output.** `update_log_keep` (default 10, at most 50, `0` = keep nothing) in the agent's
+  `config.toml` says how many runs' output the server keeps for that host; older runs are deleted.
+  View it under **Manage > Update output** (or "Update output…" in a host's ⋯ menu), admins only.
+  The agent collects the output in a 0600 file next to its state file, so output of an update that
+  ends in a reboot is still delivered after the host is back. Each run is cut to its last 1 MB.
+  The output is stored on the server, so do not make the command print secrets. With
+  `update_log_keep = 0` the output stays in the agent's journal only. Removing a host deletes its
+  stored output.
+* **Agent restarts during an update.** The unit uses `KillMode=process`, so stopping, restarting
+  or crashing the agent no longer kills a running update (killing e.g. `pacman` half way leaves
+  `/var/lib/pacman/db.lck` and a half-upgraded system). The restarted agent finds the command
+  again, keeps enforcing its original timeout, and reports its real result and output when it
+  ends; the dot stays amber meanwhile. This needs the new unit file (reinstall it with
+  `install-agent.sh`); with an old unit an agent restart still kills the command and the status
+  is "the agent restarted while the update command was running".
 * The agent's systemd unit no longer sandboxes the filesystem (`ProtectSystem` etc. were removed),
   otherwise the update could not write to `/usr`, `/var`, … Reinstall the unit when upgrading.
 

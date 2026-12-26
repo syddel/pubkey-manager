@@ -71,6 +71,11 @@ struct Config {
     /// e.g. "apt-get update && apt-get -y upgrade && reboot". Use non-interactive flags (-y).
     /// It always comes from this file; the server cannot supply a command. Unset = disabled.
     update_command: Option<String>,
+    /// How many update runs' output the server keeps for this host (shown in the web UI under
+    /// Manage > Update output). The last N runs are kept, older ones are deleted. 0 = keep none:
+    /// the output then only goes to this agent's log (the journal). Default 10, at most 50.
+    #[serde(default = "default_update_log_keep")]
+    update_log_keep: u32,
     /// Kill the update command if it runs longer than this (default 2 hours).
     #[serde(default = "default_update_timeout")]
     update_timeout_secs: u64,
@@ -114,6 +119,9 @@ struct Config {
     #[serde(skip)]
     tls: Option<Arc<rustls::ClientConfig>>,
 }
+fn default_update_log_keep() -> u32 {
+    10
+}
 fn default_metrics_interval() -> String {
     "1m".into()
 }
@@ -153,6 +161,7 @@ fn capabilities(cfg: &Config) -> Capabilities {
         users: cfg.policy.users,
         metrics_secs: cfg.metrics_secs,
         os: os_name(),
+        update_keep: if cfg.update_command.as_deref().map_or(false, |c| !c.trim().is_empty()) { cfg.update_log_keep.min(50) } else { 0 },
     }
 }
 
@@ -420,15 +429,32 @@ async fn sync(cfg: &Config, http: &reqwest::Client, state: &mut State) -> Result
     Ok(())
 }
 
-async fn post_update_result(url: String, http: reqwest::Client, token: String, ok: bool, detail: String) -> Result<(), String> {
-    http.post(url).bearer_auth(token).json(&UpdateResult { ok, detail }).send().await.and_then(|r| r.error_for_status()).map(|_| ()).map_err(|e| format!("update result: {}", chain(&e)))
+async fn post_update_result(url: String, http: reqwest::Client, token: String, ok: bool, detail: String, output: Option<String>) -> Result<(), String> {
+    http.post(url).bearer_auth(token).json(&UpdateResult { ok, detail, output }).send().await.and_then(|r| r.error_for_status()).map(|_| ()).map_err(|e| format!("update result: {}", chain(&e)))
 }
 
 /// Report the outcome of an update that was started before this process (re)started.
 async fn report_pending_update(cfg: &Config, http: &reqwest::Client, state: &State) -> Result<(), String> {
     let marker = update::marker_path(&cfg.state_file);
+    // An update command that outlived the previous agent process (see KillMode=process in the
+    // unit): keep watching it, and report its real result when it ends.
+    if update::orphan_running(&marker) {
+        let Some(token) = state.token.clone() else { return Ok(()) };
+        let (url, http, keep) = (cfg.url("/agent/v1/update-result"), http.clone(), capabilities(cfg).update_keep > 0);
+        tokio::spawn(async move {
+            if let Some((ok, detail)) = update::adopt(marker.clone(), keep).await {
+                let output = if keep { update::read_output(&marker) } else { None };
+                match post_update_result(url, http, token, ok, detail, output).await {
+                    Ok(()) => update::clear(&marker),
+                    Err(e) => log!("{e} (will be retried at next start)"),
+                }
+            }
+        });
+        return Ok(());
+    }
     let (Some((ok, detail)), Some(token)) = (update::pending(&marker), state.token.clone()) else { return Ok(()) };
-    post_update_result(cfg.url("/agent/v1/update-result"), http.clone(), token, ok, detail).await?;
+    let output = if capabilities(cfg).update_keep > 0 { update::read_output(&marker) } else { None };
+    post_update_result(cfg.url("/agent/v1/update-result"), http.clone(), token, ok, detail, output).await?;
     update::clear(&marker);
     Ok(())
 }
@@ -616,10 +642,12 @@ async fn listen(cfg: &Config, http: &reqwest::Client, state: &mut State) -> List
                                 log!("RUN-UPDATE received");
                                 let (url, http, marker) = (cfg.url("/agent/v1/update-result"), http.clone(), update::marker_path(&cfg.state_file));
                                 let timeout = Duration::from_secs(cfg.update_timeout_secs.max(60));
+                                let keep = capabilities(cfg).update_keep > 0;
                                 // Runs in the background so the push channel stays serviced.
                                 tokio::spawn(async move {
-                                    if let Some((ok, detail)) = update::run(marker.clone(), cmd, timeout).await {
-                                        match post_update_result(url, http, token, ok, detail).await {
+                                    if let Some((ok, detail)) = update::run(marker.clone(), cmd, timeout, keep).await {
+                                        let output = if keep { update::read_output(&marker) } else { None };
+                                        match post_update_result(url, http, token, ok, detail, output).await {
                                             Ok(()) => update::clear(&marker),
                                             Err(e) => log!("{e} (will be retried at next start)"),
                                         }

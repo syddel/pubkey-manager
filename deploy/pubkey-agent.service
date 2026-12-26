@@ -12,6 +12,10 @@ TimeoutStartSec=150
 ExecStart=/usr/local/bin/pubkey-agent --config /etc/pubkey-agent/config.toml
 Restart=always
 RestartSec=5
+# Stopping or restarting the agent must NOT kill a running update_command: killing e.g. pacman
+# half way through a transaction leaves its lock file (db.lck) and a half-upgraded system. Only
+# the agent itself is stopped; the restarted agent finds the command again and reports its result.
+KillMode=process
 # Needs root to write other users' ~/.ssh/authorized_keys and chown them.
 StateDirectory=pubkey-agent
 StateDirectoryMode=0700    # the state file holds this host's token

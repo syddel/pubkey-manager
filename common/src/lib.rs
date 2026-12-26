@@ -42,6 +42,9 @@ pub struct Capabilities {
     /// PRETTY_NAME from /etc/os-release.
     #[serde(default)]
     pub os: String,
+    /// How many past update runs' output the server should keep for this host (0 = none).
+    #[serde(default)]
+    pub update_keep: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -277,6 +280,9 @@ pub fn validate_service_name(n: &str) -> Result<(), String> {
 pub struct UpdateResult {
     pub ok: bool,
     pub detail: String,
+    /// Everything the update command printed (tail-truncated). `None` when this agent keeps no output.
+    #[serde(default)]
+    pub output: Option<String>,
 }
 
 // -------------------------------------------------------------- validation

@@ -33,6 +33,7 @@ enroll_token = "CHANGE-ME-same-as-server-PKM_ENROLL_TOKEN"
 # host's dot is amber ("Update in progress"); it turns green again once it finishes (or the host
 # has rebooted and reconnected) and red if the command exits non-zero or times out.
 # update_command = "apt-get update && apt-get -y upgrade && apt-get -y dist-upgrade && apt-get -y autoremove && reboot"
+# update_log_keep = 10            # keep the output of the last N update runs on the server (0 = none, max 50)
 # update_timeout_secs = 7200      # the command is killed after this long (default 2 hours)
 
 # --- Dashboard and remote management (all optional; the server can never enable these remotely) ---

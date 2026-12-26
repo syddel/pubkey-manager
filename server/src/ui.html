@@ -114,7 +114,7 @@ td.act{white-space:nowrap;text-align:right}td.act button{margin-left:4px}
  <div id="dash-cards" class="cards"></div><div id="dash-detail"></div></section>
 <section id="p-manage" role="tabpanel" hidden><h2>Manage a host</h2>
  <div class="bar"><span class="mut">Target</span><select id="m-host" aria-label="Target host"></select><span id="m-hint" class="hint"></span></div>
- <div class="sub" role="tablist"><button id="msub-packages" role="tab" aria-selected="true">Packages</button><button id="msub-services" role="tab" aria-selected="false">Services</button><button id="msub-users" role="tab" aria-selected="false">Users</button><button id="msub-jobs" role="tab" aria-selected="false">History</button></div>
+ <div class="sub" role="tablist"><button id="msub-packages" role="tab" aria-selected="true">Packages</button><button id="msub-services" role="tab" aria-selected="false">Services</button><button id="msub-users" role="tab" aria-selected="false">Users</button><button id="msub-updates" role="tab" aria-selected="false">Update output</button><button id="msub-jobs" role="tab" aria-selected="false">History</button></div>
  <div id="m-body"></div><div id="m-out" class="res"></div></section>
 <section id="p-accounts" role="tabpanel" hidden><h2>Admin accounts</h2><div id="accounts"></div>
  <form id="addadmin" class="adm"><input name="username" placeholder="username" required autocomplete="off"><input name="password" type="password" placeholder="password (10+ characters)" required autocomplete="new-password" size="26">
@@ -249,6 +249,7 @@ function openMenu(btn,x){
   const adm=isAdmin();
   const m=h('div',{className:'menu',role:'menu'},
     item('Manage…','',()=>manageHost(x.id)),
+    adm&&x.can_update?item('Update output…','',()=>{manageHost(x.id);man.sub='updates';renderManage()}):'',
     adm?item('Push keys now','',()=>api('POST','/push',{host_ids:[x.id]}).then(r=>pushed(r,x.hostname),fail)):'',
     adm&&x.can_update?item(x.status==='updating'?'Update (in progress)':'Run update','',
       ()=>confirm('Run the update command on '+x.hostname+' now? It may reboot the host.')&&api('POST','/update',{host_ids:[x.id]}).then(r=>updated(r,x.hostname),fail),x.status==='updating'):'',
@@ -443,16 +444,17 @@ function showResults(res){
   $('#m-out').scrollIntoView({block:'nearest'})}
 function renderManage(){
   fillManageHosts();
-  for(const s of['packages','services','users','jobs'])$('#msub-'+s).setAttribute('aria-selected',s===man.sub);
+  for(const s of['packages','services','users','updates','jobs'])$('#msub-'+s).setAttribute('aria-selected',s===man.sub);
   const body=$('#m-body');
   const ids=mTargets();
   $('#m-hint').textContent=ids.length>1?'Actions run on all '+ids.length+' hosts; listings need a single host.':'';
   if(!ids.length){showMsg(body,hostsNow.length?'Choose a target host.':'No hosts yet.');return}
   if(man.sub==='jobs')return renderJobs(body);
+  if(man.sub==='updates')return renderUpdates(body);
   if(!featureOk(man.sub)){showMsg(body,(ids.length>1?'At least one selected host does':'This host does')+' not have '+man.sub+' management enabled. Set '+flagName[man.sub]+' = true in its config.toml and restart the agent.');return}
   ({packages:renderPkgs,services:renderSvcs,users:renderUsers})[man.sub](body);
 }
-for(const s of['packages','services','users','jobs'])$('#msub-'+s).onclick=()=>{man.sub=s;$('#m-out').replaceChildren();renderManage()};
+for(const s of['packages','services','users','updates','jobs'])$('#msub-'+s).onclick=()=>{man.sub=s;$('#m-out').replaceChildren();renderManage()};
 $('#m-host').onchange=()=>{man.pkgs=man.svcs=man.users=null;man.svcState=man.svcBoot='';$('#m-out').replaceChildren();renderManage()};
 const LISTOP={pkgs:'pkg_list',svcs:'service_list',users:'user_list'};
 // (Re)load one of the listings for the single selected host and redraw; failures show their output.
@@ -586,6 +588,33 @@ async function renderJobs(body){
     body.replaceChildren(jobs.length?table(['When','Host','Action','Result','By',''],jobs.map(j=>h('tr',{},h('td',{},when(j.created_ms)),h('td',{},hostName(j.host_id)),h('td',{},j.summary),
       h('td',{},h('span',{className:'pill '+(j.status==='ok'?'ok':j.status==='running'?'warn':'bad')},j.status)),h('td',{className:'mut'},j.actor),
       h('td',{className:'act'},h('button',{className:'s xs',onclick:async()=>{const f=await api('GET','/jobs/'+j.id);showResults([f])}},'Output'))))):h('p',{className:'mut'},'No jobs yet.'))
+  }catch(e){fail(e)}
+}
+
+// ---- stored output of "Run update" (last N runs per host; N is update_log_keep in the agent's config.toml)
+async function renderUpdates(body){
+  const id=mSingle();
+  if(id==null){showMsg(body,'Choose a single host to see the output of its updates.');return}
+  if(!isAdmin()){showMsg(body,'Only admins can see update output.');return}
+  const keep=(capsOf(id).update_keep)||0;
+  body.replaceChildren(h('p',{className:'mut'},'Loading…'));
+  try{
+    const runs=await api('GET','/hosts/'+id+'/updates');
+    const dur=r=>r.started_ms?Math.max(0,Math.round((r.finished_ms-r.started_ms)/1000))+'s':'';
+    const size=n=>n>=1048576?(n/1048576).toFixed(1)+' MB':n>=1024?Math.round(n/1024)+' KB':n+' B';
+    const note=keep>0?'The last '+keep+' update run'+(keep===1?'':'s')+' are kept for this host (update_log_keep in its config.toml).'
+      :'This host keeps no update output. Set update_log_keep (for example 10) in its config.toml, together with update_command, and restart the agent.';
+    body.replaceChildren(h('p',{className:'mut'},note),
+      runs.length?table(['Finished','Duration','Result','Size',''],runs.map(r=>h('tr',{},
+        h('td',{className:'nw'},when(r.finished_ms)),h('td',{className:'nw'},dur(r)),
+        h('td',{},h('span',{className:'pill '+(r.ok?'ok':'bad')},r.ok?'ok':'failed'),' ',h('span',{className:'mut'},r.ok?'':r.detail)),
+        h('td',{className:'mut nw'},size(r.bytes)),
+        h('td',{className:'act'},h('button',{className:'xs',onclick:async()=>{
+          const f=await api('GET','/updates/'+r.id);
+          $('#m-out').replaceChildren(
+            h('h5',{},hostName(id)+' - update finished '+when(f.finished_ms)+' ',h('span',{className:'pill '+(f.ok?'ok':'bad')},f.ok?'ok':'failed')),
+            h('pre',{className:'out'},f.output||'(no output)'));
+          $('#m-out').scrollIntoView({block:'nearest'})}},'View output'))))):h('p',{className:'mut'},'No update output stored yet.'));
   }catch(e){fail(e)}
 }
 

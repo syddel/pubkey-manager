@@ -212,6 +212,16 @@ CREATE TABLE IF NOT EXISTS jobs (
   actor TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_host ON jobs(host_id, id);
+CREATE TABLE IF NOT EXISTS update_runs (
+  id INTEGER PRIMARY KEY,
+  host_id INTEGER NOT NULL,
+  started_ms INTEGER,
+  finished_ms INTEGER NOT NULL,
+  ok INTEGER NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  output TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS update_runs_host ON update_runs(host_id, id);
 CREATE TABLE IF NOT EXISTS metrics (
   host_id INTEGER NOT NULL,
   ts_ms INTEGER NOT NULL,
@@ -515,6 +525,34 @@ async fn agent_update_result(State(app): St, headers: HeaderMap, Json(r): Json<U
     let id = app.host_for_token(&headers)?;
     let detail: String = r.detail.chars().take(500).collect();
     let db = app.db.lk();
+    // Keep the output of the last N runs, N being what the host's own config.toml asks for (at most 50).
+    if let Some(output) = &r.output {
+        let (started, caps): (Option<i64>, Option<String>) = db
+            .query_row("SELECT update_ms, caps FROM hosts WHERE id=?", [id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(ise)?;
+        let keep = caps.and_then(|c| serde_json::from_str::<Capabilities>(&c).ok()).map_or(0, |c| c.update_keep.min(50));
+        if keep > 0 {
+            let mut out = output.as_str();
+            const CAP: usize = 1_000_000;
+            if out.len() > CAP {
+                let mut cut = out.len() - CAP;
+                while !out.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                out = &out[cut..];
+            }
+            db.execute(
+                "INSERT INTO update_runs(host_id, started_ms, finished_ms, ok, detail, output) VALUES(?,?,?,?,?,?)",
+                params![id, started, now_ms(), r.ok, detail, out],
+            )
+            .map_err(ise)?;
+            db.execute(
+                "DELETE FROM update_runs WHERE host_id = ?1 AND id NOT IN (SELECT id FROM update_runs WHERE host_id = ?1 ORDER BY id DESC LIMIT ?2)",
+                params![id, keep],
+            )
+            .map_err(ise)?;
+        }
+    }
     db.execute(
         "UPDATE hosts SET update_state=?, update_detail=?, last_seen=? WHERE id=?",
         params![if r.ok { "ok" } else { "failed" }, detail, now(), id],
@@ -775,6 +813,7 @@ async fn delete_host(State(app): St, h: HeaderMap, Path(id): Path<i64>) -> ApiRe
         db.execute("DELETE FROM grants WHERE host_id = ?", [id]).map_err(ise)?;
         db.execute("DELETE FROM jobs WHERE host_id = ?", [id]).map_err(ise)?;
         db.execute("DELETE FROM metrics WHERE host_id = ?", [id]).map_err(ise)?;
+        db.execute("DELETE FROM update_runs WHERE host_id = ?", [id]).map_err(ise)?;
         db.execute("DELETE FROM hosts WHERE id = ?", [id]).map_err(ise)?;
     }
     app.audit(&who, "host.remove", &format!("#{id}"), "");
@@ -793,12 +832,45 @@ async fn delete_all_hosts(State(app): St, h: HeaderMap) -> ApiResult<Value> {
         db.execute("DELETE FROM grants WHERE host_id != 0", []).map_err(ise)?;
         db.execute("DELETE FROM jobs", []).map_err(ise)?;
         db.execute("DELETE FROM metrics", []).map_err(ise)?;
+        db.execute("DELETE FROM update_runs", []).map_err(ise)?;
         db.execute("DELETE FROM hosts", []).map_err(ise)?
     };
     app.audit(&who, "host.remove_all", "", &format!("{removed} host(s)"));
     app.hub.lk().clear();
     app.data_changed();
     Ok(Json(json!({"removed": removed})))
+}
+
+/// The stored update runs of one host (newest first), without their output.
+async fn list_update_runs(State(app): St, h: HeaderMap, Path(id): Path<i64>) -> ApiResult<Vec<Value>> {
+    app.is_admin(&h)?;
+    let db = app.db.lk();
+    let mut st = db
+        .prepare("SELECT id, started_ms, finished_ms, ok, detail, LENGTH(output) FROM update_runs WHERE host_id = ? ORDER BY id DESC")
+        .map_err(ise)?;
+    let v = st
+        .query_map([id], |r| {
+            Ok(json!({"id": r.get::<_, i64>(0)?, "started_ms": r.get::<_, Option<i64>>(1)?, "finished_ms": r.get::<_, i64>(2)?,
+                      "ok": r.get::<_, i64>(3)? != 0, "detail": r.get::<_, String>(4)?, "bytes": r.get::<_, i64>(5)?}))
+        })
+        .map_err(ise)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ise)?;
+    Ok(Json(v))
+}
+
+/// One stored update run, with its output.
+async fn get_update_run(State(app): St, h: HeaderMap, Path(id): Path<i64>) -> ApiResult<Value> {
+    app.is_admin(&h)?;
+    let db = app.db.lk();
+    db.query_row("SELECT id, host_id, started_ms, finished_ms, ok, detail, output FROM update_runs WHERE id = ?", [id], |r| {
+        Ok(json!({"id": r.get::<_, i64>(0)?, "host_id": r.get::<_, i64>(1)?, "started_ms": r.get::<_, Option<i64>>(2)?, "finished_ms": r.get::<_, i64>(3)?,
+                  "ok": r.get::<_, i64>(4)? != 0, "detail": r.get::<_, String>(5)?, "output": r.get::<_, String>(6)?}))
+    })
+    .optional()
+    .map_err(ise)?
+    .map(Json)
+    .ok_or((StatusCode::NOT_FOUND, "no such update run".into()))
 }
 
 async fn host_desired(State(app): St, h: HeaderMap, Path(id): Path<i64>) -> ApiResult<DesiredState> {
@@ -1089,6 +1161,8 @@ fn build(app: Arc<App>) -> Router {
         .route("/api/hosts", get(list_hosts).delete(delete_all_hosts))
         .route("/api/hosts/{id}", delete(delete_host))
         .route("/api/hosts/{id}/desired", get(host_desired))
+        .route("/api/hosts/{id}/updates", get(list_update_runs))
+        .route("/api/updates/{id}", get(get_update_run))
         .route("/api/keys", get(list_keys).post(add_key))
         .route("/api/keys/{id}", delete(delete_key).put(edit_key))
         .route("/api/grants", get(list_grants).post(add_grant))
